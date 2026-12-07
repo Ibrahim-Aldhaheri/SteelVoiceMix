@@ -188,9 +188,10 @@ class _ChannelBoostRow:
 
 
 class SinksTab(QWidget):
-    def __init__(self, daemon_client, parent=None):
+    def __init__(self, daemon_client, parent=None, *, settings: dict):
         super().__init__(parent)
         self._daemon = daemon_client
+        self._settings = settings
         self._media_enabled = False
         self._hdmi_enabled = False
         self._media_reenable_timer = QTimer(self)
@@ -340,14 +341,7 @@ class SinksTab(QWidget):
         live from pactl so it always reflects what's actually
         plugged in. Saved as `redirect_{sink|source}_on_{connect|
         disconnect}_{enabled,target}` in settings.json."""
-        s = self._settings if hasattr(self, "_settings") else None
-        # Daemon-tab pattern: Sinks tab gets settings via the GUI
-        # settings dict passed to the parent window. We don't have
-        # that dependency here today; we fall back to reading via
-        # gui.settings.load() each call.
-        from ..settings import load as load_settings
-        settings = load_settings()
-        self._settings_cache = settings  # keep reference
+        settings = self._settings
 
         rows: list = []
 
@@ -452,31 +446,29 @@ class SinksTab(QWidget):
     def _on_redirect_toggled(
         self, kind: str, checked: bool, combo: QComboBox,
     ) -> None:
-        self._settings_cache[f"redirect_{kind}_enabled"] = bool(checked)
-        save_settings(self._settings_cache)
+        self._settings[f"redirect_{kind}_enabled"] = bool(checked)
+        save_settings(self._settings)
         combo.setEnabled(checked)
 
     def _on_redirect_target_changed(
         self, kind: str, combo: QComboBox,
     ) -> None:
         target = combo.currentData() or ""
-        self._settings_cache[f"redirect_{kind}_target"] = str(target)
-        save_settings(self._settings_cache)
+        self._settings[f"redirect_{kind}_target"] = str(target)
+        save_settings(self._settings)
 
     def _refresh_all_redirect_combos(self) -> None:
         """Re-enumerate device lists for all four redirect combos.
         Useful when the user plugs/unplugs a device and wants the
         target dropdown to pick it up without restarting the GUI."""
-        from ..settings import load as load_settings
-        settings = load_settings()
-        self._settings_cache = settings
+
         for kind in (
             "sink_on_connect", "sink_on_disconnect",
             "source_on_connect", "source_on_disconnect",
         ):
             combo = getattr(self, f"_redirect_{kind}_combo", None)
             if combo is not None:
-                self._populate_redirect_combo(combo, kind, settings)
+                self._populate_redirect_combo(combo, kind, self._settings)
 
     # ------------------------------------------------- public state queries
 

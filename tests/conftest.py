@@ -9,23 +9,27 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 os.environ.setdefault("STEELVOICEMIX_STUB_SYSTEM", "1")
-os.environ.setdefault("XDG_RUNTIME_DIR", "/tmp/steelvoicemix-test-runtime")
-os.makedirs(os.environ["XDG_RUNTIME_DIR"], exist_ok=True)
+
 
 # CRITICAL: settings.py derives its config dir from Path.home(), not
 # XDG_CONFIG_HOME, so tests would otherwise read and WRITE the real
 # ~/.config/steelvoicemix/settings.json. Redirect HOME (and
 # XDG_CONFIG_HOME, which eq_presets uses) to a throwaway dir BEFORE any
 # gui.* module is imported, so nothing ever touches real user data.
-_TEST_HOME = "/tmp/steelvoicemix-test-home"
-os.makedirs(os.path.join(_TEST_HOME, ".config"), exist_ok=True)
-os.environ["HOME"] = _TEST_HOME
-os.environ["XDG_CONFIG_HOME"] = os.path.join(_TEST_HOME, ".config")
+def pytest_configure(config):
+    sandbox = tempfile.TemporaryDirectory(prefix="steelvoicemix-test-")
+    config.add_cleanup(sandbox.cleanup)
+    os.environ["HOME"] = sandbox.name
+    os.environ["XDG_CONFIG_HOME"] = os.path.join(sandbox.name, ".config")
+    os.environ["XDG_RUNTIME_DIR"] = os.path.join(sandbox.name, "run")
+    os.mkdir(os.environ["XDG_CONFIG_HOME"])
+    os.mkdir(os.environ["XDG_RUNTIME_DIR"], 0o700)
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -36,7 +37,7 @@ def _derive_app_version() -> str:
 # Bumped manually on each beta cut; runtime derives from RPM if
 # available so this constant only matters in source-checkout /
 # manual-install scenarios.
-_APP_VERSION_FALLBACK = "0.4.3~beta6"
+_APP_VERSION_FALLBACK = "0.4.3~beta7"
 APP_VERSION = _derive_app_version()
 
 CONFIG_DIR = Path.home() / ".config" / APP_NAME
@@ -221,7 +222,7 @@ def _migrate_legacy() -> dict[str, Any] | None:
 
 def load() -> dict[str, Any]:
     """Load settings, falling back to defaults. Migrates legacy conf on first run."""
-    settings = dict(DEFAULTS)
+    settings = deepcopy(DEFAULTS)
     if SETTINGS_FILE.exists():
         try:
             loaded = json.loads(SETTINGS_FILE.read_text())
@@ -489,15 +490,6 @@ def reset_to_defaults_preserving_profiles(settings: dict[str, Any]) -> None:
     persistent state separately."""
     profiles = _profiles_dict(settings)
     settings.clear()
-    for k, v in DEFAULTS.items():
-        # Deep-copy mutable defaults so the clear+restore cycle
-        # doesn't accidentally have settings sharing references with
-        # the module-level DEFAULTS dict.
-        if isinstance(v, dict):
-            settings[k] = {}
-        elif isinstance(v, list):
-            settings[k] = []
-        else:
-            settings[k] = v
+    settings.update(deepcopy(DEFAULTS))
     settings["profiles"] = profiles
     save(settings)
