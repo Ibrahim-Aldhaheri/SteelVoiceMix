@@ -171,7 +171,6 @@ class EqualizerTab(QWidget):
         self,
         daemon_client,
         settings: dict,
-        game_eq_manager=None,
         voice_test=None,
         parent=None,
     ):
@@ -180,11 +179,8 @@ class EqualizerTab(QWidget):
         # Settings dict is shared with the rest of the GUI so favourite
         # changes persist alongside overlay/profile prefs.
         self._settings = settings
-        # GameProfileManager — used by the Auto Game-EQ card at the
-        # bottom of the page. We hold it so the binding-add dropdown
-        # can read latest_seen() and the "currently detected" line
-        # can subscribe to detected_changed.
-        self._game_eq_manager = game_eq_manager
+        # Attached once the manager can reference this tab's band state.
+        self._game_eq_manager = None
         # Shared VoiceTestService — drives the Hear Yourself button
         # that replaces the Test Audio card when the user is on the
         # Mic channel. Owned by MixerGUI so the Microphone tab and
@@ -309,21 +305,6 @@ class EqualizerTab(QWidget):
         # we re-run this populate to keep the combo in sync.
         self._refresh_channel_combo()
 
-        # Banner shown when Auto Game-EQ has overridden the Game
-        # channel. While this is visible, the Game-channel sliders +
-        # preset combo are read-only (any change would be clobbered
-        # by the next watcher tick anyway). The banner lives inside
-        # the Equalizer card so it stays put as the user scrolls
-        # through preset / bands / favourites cards below.
-        self.auto_lock_banner = QLabel("")
-        self.auto_lock_banner.setStyleSheet(
-            "background: #FF9800; color: white; "
-            "padding: 6px 10px; border-radius: 6px; "
-            "font-size: 11px; font-weight: bold;"
-        )
-        self.auto_lock_banner.setWordWrap(True)
-        self.auto_lock_banner.hide()
-
         # Preset row: searchable dropdown filtered by the current channel,
         # plus Load / Save / Delete actions. The combo is editable so the
         # user can type to filter (the QCompleter does substring match
@@ -432,12 +413,13 @@ class EqualizerTab(QWidget):
         layout.addWidget(card(
             None,
             enable_row,
-            self.auto_lock_banner,
             preset_picker_row,
             preset_btn_row,
             self.favourites_card_layout,
         ))
         self._refresh_favourites_card()
+        self.auto_game_card = self._build_auto_game_card()
+        layout.addWidget(self.auto_game_card)
 
         # 10 vertical sliders, one per band. The musical name + frequency
         # labels are populated dynamically from the current channel's
@@ -680,18 +662,10 @@ class EqualizerTab(QWidget):
         # toggling either button toggles both.
         self.voice_test_card = self._build_voice_test_card()
 
-        # Auto Game-EQ card — lives on the EQ page (rather than
-        # buried in Settings) so users find it where they manage
-        # their EQ.
-        self.auto_game_card = self._build_auto_game_card()
         self.testing_disclosure = disclosure(
-            self.tr("Testing & automation"),
+            self.tr("Listening checks"),
             self.test_audio_card,
             self.voice_test_card,
-            self.auto_game_card,
-            description=self.tr(
-                "Optional listening checks and automatic game-preset switching."
-            ),
         )
         layout.addWidget(self.testing_disclosure)
 
@@ -757,6 +731,8 @@ class EqualizerTab(QWidget):
         Mic. Hear Yourself is only meaningful on Mic — hides
         elsewhere."""
         is_mic = (channel == "mic")
+        if hasattr(self, "auto_game_card"):
+            self.auto_game_card.setVisible(channel == "game")
         if hasattr(self, "test_audio_card"):
             self.test_audio_card.setVisible(not is_mic)
         if hasattr(self, "voice_test_card"):
@@ -770,7 +746,7 @@ class EqualizerTab(QWidget):
         directly to the GameProfileManager for runtime state and to
         settings.json for persistence."""
         auto_row, self.auto_game_toggle = labelled_toggle(
-            self.tr("Auto-switch EQ when a known game launches"),
+            self.tr("Auto Game EQ"),
             badge="ALPHA",
         )
         self.auto_game_toggle.setChecked(
@@ -778,21 +754,14 @@ class EqualizerTab(QWidget):
         )
         self.auto_game_toggle.toggled.connect(self._toggle_auto_game)
 
-        self.detected_label = QLabel(self.tr("Currently detected: none"))
+        self.detected_label = QLabel()
         # Force plain text: this label shows a PipeWire application.name
         # harvested from other running apps (any local process can set
         # an arbitrary stream name). The default AutoText format would
         # render name-embedded HTML, allowing UI spoofing inside our GUI.
         self.detected_label.setTextFormat(Qt.PlainText)
         self.detected_label.setWordWrap(True)
-        self.detected_label.setStyleSheet(
-            "font-size: 10px; padding: 4px 0; "
-            "color: palette(placeholder-text);"
-        )
-        if self._game_eq_manager is not None:
-            self._game_eq_manager.detected_changed.connect(
-                self._on_detected_changed
-            )
+        self._on_detected_changed("", None, False)
 
         self.bindings_table = QTableWidget(0, 3)
         self.bindings_table.setHorizontalHeaderLabels(
@@ -827,32 +796,22 @@ class EqualizerTab(QWidget):
         bindings_btns.addWidget(del_btn)
         bindings_btns.addStretch(1)
 
-        help_lbl = QLabel(
-            self.tr(
-                "When on, the app watches PipeWire for active audio "
-                "clients and applies a matching ASM preset to the Game "
-                "channel. The table below overrides the auto-match — bind "
-                "the same preset to several games to share one tuning. "
-                "Closing the game restores whatever EQ you had before. "
-                "Note: the EQ only takes effect when the game's audio is "
-                "routed to SteelGame; if the status above says 'not on "
-                "SteelGame', move the stream via your system audio "
-                "settings or pavucontrol."
-            )
-        )
-        help_lbl.setWordWrap(True)
-        help_lbl.setStyleSheet(
-            "color: palette(text);"
-        )
-
         return card(
-            self.tr("Auto Game-EQ"),
+            None,
             auto_row,
             self.detected_label,
-            self.bindings_table,
-            bindings_btns,
-            help_lbl,
+            disclosure(
+                self.tr("Manual bindings"), self.bindings_table, bindings_btns,
+                description=self.tr("Bind an audio stream name to a Game preset. "
+                                    "The first matching binding wins."),
+            ),
         )
+
+    def attach_game_eq_manager(self, manager) -> None:
+        self._game_eq_manager = manager
+        manager.detected_changed.connect(self._on_detected_changed)
+        manager.applied_changed.connect(self._on_auto_applied)
+        manager.bands_to_load.connect(self._on_auto_bands_load)
 
     def _toggle_auto_game(self, checked: bool) -> None:
         self._settings["auto_game_eq_enabled"] = checked
@@ -882,7 +841,7 @@ class EqualizerTab(QWidget):
     def _on_auto_applied(self, preset_name: str) -> None:
         """GameProfileManager signal: Auto Game-EQ has applied a
         preset (preset_name truthy) or restored the user snapshot
-        (empty string). Update the status banner, sync the preset
+        (empty string). Sync the preset
         combo to the auto-loaded preset (or the user's pre-game
         preset on restore), and force a slider re-render."""
         was_engaged = self._auto_applied_preset is not None
@@ -894,15 +853,7 @@ class EqualizerTab(QWidget):
                 self._pre_auto_preset_game = self._active_preset_by_channel.get(
                     "game", ""
                 )
-            self.auto_lock_banner.setText(
-                self.tr(
-                    "Auto Game-EQ active — preset: {preset}. Sliders "
-                    "are still editable; your tweaks stay until the next "
-                    "game change or until you close the game (at which "
-                    "point your pre-game EQ is restored)."
-                ).format(preset=preset_name)
-            )
-            self.auto_lock_banner.show()
+
             self._active_preset_by_channel["game"] = preset_name
             self._persist_active_presets()
             if self._current_channel == "game":
@@ -915,9 +866,7 @@ class EqualizerTab(QWidget):
                         self.preset_combo.blockSignals(was_blocked)
                 self._render_sliders_for_channel("game")
         else:
-            # Disengaging — restore both the banner and the preset
-            # combo to whatever the user had selected pre-game.
-            self.auto_lock_banner.hide()
+            # Restore the selection shown before the game started.
             previous = getattr(self, "_pre_auto_preset_game", "") or ""
             self._active_preset_by_channel["game"] = previous
             self._persist_active_presets()
@@ -941,46 +890,18 @@ class EqualizerTab(QWidget):
     def _on_detected_changed(
         self, name: str, preset, on_steel_game: bool
     ) -> None:
-        if not name:
-            self.detected_label.setText(self.tr("Currently detected: none"))
-            self.detected_label.setStyleSheet(
-                "font-size: 10px; padding: 4px 0; "
-                "color: palette(placeholder-text);"
-            )
-            return
-        preset_part = (
-            f" → {preset}" if preset else self.tr(" (no preset match)")
-        )
-        if on_steel_game:
-            # We confirmed the sink-input is on SteelGame — EQ will
-            # be audible.
-            self.detected_label.setText(
-                self.tr("Currently detected: {name}{suffix}").format(
-                    name=name, suffix=preset_part,
-                )
-            )
-            self.detected_label.setStyleSheet(
-                "font-size: 10px; padding: 4px 0; color: #4CAF50;"
-            )
+        if not self.auto_game_toggle.isChecked():
+            text = self.tr("Off — turn on to select a preset when a game plays audio.")
+        elif not name:
+            text = self.tr("Waiting for game audio — start playback in your game.")
+        elif not preset:
+            text = self.tr("No matching preset for {name}. Open Manual bindings to choose one.")
+        elif not on_steel_game:
+            text = self.tr("Detected: {name} → {preset}. Stream not routed to SteelGame in this scan. "
+                           "Select SteelGame for the game in system audio settings.")
         else:
-            # The EQ command IS sent regardless — the manager doesn't
-            # gate on this flag — but if PipeWire didn't report a
-            # SteelGame routing for this stream, the EQ change might
-            # not be audible. Two cases: (a) the user really has the
-            # game on a different sink, (b) PipeWire's metadata-based
-            # routing hides the SteelGame target from pactl. Reword
-            # so the user knows it's a "maybe" not a "definitely
-            # won't work".
-            self.detected_label.setText(
-                self.tr(
-                    "Currently detected: {name}{suffix} — EQ applied; "
-                    "if you don't hear a change, route the game to "
-                    "SteelGame in your system audio settings"
-                ).format(name=name, suffix=preset_part)
-            )
-            self.detected_label.setStyleSheet(
-                "font-size: 10px; padding: 4px 0; color: #FF9800;"
-            )
+            text = self.tr("Selected on SteelGame: {preset}\nAudio stream: {name}")
+        self.detected_label.setText(text.format(name=name, preset=preset))
 
     def _bindings_list(self) -> list[dict]:
         """Read the bindings list from settings, normalising the

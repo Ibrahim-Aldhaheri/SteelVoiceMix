@@ -157,7 +157,7 @@ class MixerGUI(QMainWindow):
         # can both drive the same "Hear yourself" toggle in sync.
         self.voice_test = VoiceTestService(self)
         self.home_tab = HomeTab(self.daemon_client)
-        self.sinks_tab = SinksTab(self.daemon_client)
+        self.sinks_tab = SinksTab(self.daemon_client, settings=self.settings)
         self.surround_tab = SurroundTab(self.daemon_client, self.settings)
         self.deck_tab = DeckTab(self.daemon_client)
         self.mic_tab = MicrophoneTab(
@@ -175,16 +175,7 @@ class MixerGUI(QMainWindow):
         self.game_eq_manager = GameProfileManager(
             self.daemon_client, self.settings, self.eq_tab._bands_by_channel
         )
-        self.eq_tab._game_eq_manager = self.game_eq_manager
-        self.eq_tab._game_eq_manager.detected_changed.connect(
-            self.eq_tab._on_detected_changed
-        )
-        self.eq_tab._game_eq_manager.applied_changed.connect(
-            self.eq_tab._on_auto_applied
-        )
-        self.eq_tab._game_eq_manager.bands_to_load.connect(
-            self.eq_tab._on_auto_bands_load
-        )
+        self.eq_tab.attach_game_eq_manager(self.game_eq_manager)
         self.settings_tab = SettingsTab(
             self.settings, self.overlay, self.sinks_tab, self.daemon_client,
             eq_tab=self.eq_tab, mic_tab=self.mic_tab,

@@ -63,6 +63,19 @@ def test_effect_becomes_available_when_headset_returns(window, qapp):
     assert win.home_tab._pills["eq"].text() == "EQ: On"
 
 
+def test_redirect_edit_preserves_other_preferences(window):
+    from gui import settings
+
+    win, _ = window
+    win.sinks_tab._refresh_all_redirect_combos()
+    win.settings["start_minimized"] = True
+    settings.save(win.settings)
+    win.sinks_tab._redirect_sink_on_connect_toggle.setChecked(True)
+
+    assert settings.load()["start_minimized"] is True
+    assert win.settings["redirect_sink_on_connect_enabled"] is True
+
+
 # --------------------------------------------------------------- Equalizer
 
 def test_eq_toggle_and_slider_send_commands(window, qapp):
