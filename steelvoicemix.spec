@@ -1,5 +1,5 @@
 Name:           steelvoicemix
-Version:        0.4.3
+Version:        0.4.4
 Release:        1%{?dist}
 Summary:        ChatMix for SteelSeries Arctis Nova Pro Wireless on Linux
 
@@ -163,6 +163,10 @@ udevadm control --reload-rules 2>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/steelvoicemix.svg
 
 %changelog
+* Sun Dec 13 2026 Ibrahim Aldhaheri <ibrahim@abokhalil.dev> - 0.4.4-1
+- Choose which apps switch between Game and Media in Sinks. Other apps and the system default stay unchanged.
+- Set a separate system-wide shortcut for selected apps. The selection and routing choice persist across restarts.
+- Fix gaps in Settings, stack controls on narrow windows and move manual shortcut instructions into a collapsible section.
 * Sun Dec 13 2026 Ibrahim Aldhaheri <ibrahim@abokhalil.dev> - 0.4.3-1
 - Set up a system-wide shortcut to cycle audio outputs from Settings, including when the GUI starts as a user service.
 - Choose a surround profile, adjust individual speaker levels and test the selected channel.

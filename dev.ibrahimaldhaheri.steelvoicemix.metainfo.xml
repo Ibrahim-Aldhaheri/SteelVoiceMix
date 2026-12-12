@@ -41,6 +41,13 @@
     <modalias>usb:v1038p12E0*</modalias>
   </provides>
   <releases>
+    <release version="0.4.4" date="2026-12-13" type="stable">
+      <description>
+        <p>
+          Choose which apps switch between Game and Media in Sinks. Other apps and the system default stay unchanged. Set a separate system-wide shortcut for selected apps. The selection and routing choice persist across restarts. Fix gaps in Settings, stack controls on narrow windows and move manual shortcut instructions into a collapsible section.
+        </p>
+      </description>
+    </release>
     <release version="0.4.3" date="2026-12-13" type="stable">
       <description>
         <p>
