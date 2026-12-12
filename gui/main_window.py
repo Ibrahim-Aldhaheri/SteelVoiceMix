@@ -113,7 +113,12 @@ class MixerGUI(QMainWindow):
         self.global_shortcut.status.connect(self.settings_tab.global_shortcut_status.setText)
         self.global_shortcut.activated.connect(self._cycle_output)
         self.global_shortcut.bound.connect(self._global_shortcut_bound)
-        if self.settings.get("global_cycle_shortcut_enabled"):
+        self.sinks_tab.configure_media_shortcut.connect(self.global_shortcut.configure_media)
+        self.global_shortcut.media_status.connect(self.sinks_tab.media_shortcut_status.setText)
+        self.global_shortcut.media_activated.connect(self.sinks_tab.toggle_media_routing)
+        self.global_shortcut.media_bound.connect(self._media_shortcut_bound)
+        if (self.settings.get("global_cycle_shortcut_enabled")
+                or self.settings.get("global_media_shortcut_enabled")):
             self.global_shortcut.restore()
         self._wire_daemon_signals()
         if self.has_tray:
@@ -132,6 +137,11 @@ class MixerGUI(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._cleanup_on_quit)
+
+    def _media_shortcut_bound(self, bound: bool) -> None:
+        if bound and not self.settings.get("global_media_shortcut_enabled"):
+            self.settings["global_media_shortcut_enabled"] = True
+            save_settings(self.settings)
 
     def _cycle_output(self) -> None:
         sink_cycle.cycle_default_sink(self.settings.get("default_sink_cycle_exclude"))
@@ -321,6 +331,7 @@ class MixerGUI(QMainWindow):
         self.signals.battery_updated.connect(self._on_battery_for_tray)
 
         self.signals.media_sink_changed.connect(self.sinks_tab.on_media_changed)
+        self.signals.media_routing_changed.connect(self.sinks_tab.on_media_routing_changed)
         self.signals.hdmi_sink_changed.connect(self.sinks_tab.on_hdmi_changed)
         # The EQ tab also tracks sink state so it can show / hide the
         # Media + HDMI rows in the channel combo dynamically.

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QHBoxLayout,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from ..media_app_picker import MediaAppPicker
 from ..settings import save as save_settings
 from ..widgets import (
     NoWheelSlider,
@@ -188,6 +189,8 @@ class _ChannelBoostRow:
 
 
 class SinksTab(QWidget):
+    configure_media_shortcut = Signal()
+
     def __init__(self, daemon_client, parent=None, *, settings: dict):
         super().__init__(parent)
         self._daemon = daemon_client
@@ -257,6 +260,8 @@ class SinksTab(QWidget):
 
         layout.addWidget(card(self.tr("Virtual Sinks"), media_row, hdmi_row, sinks_help))
 
+        layout.addWidget(self._build_media_routing_card())
+
         # Auto-routing card --------------------------------------------
         # Marked ALPHA — author hasn't pushed on it and treats it as
         # nice-to-have (per the user's flagged-as-experimental note).
@@ -273,7 +278,12 @@ class SinksTab(QWidget):
         )
         self.auto_route_toggle.toggled.connect(self._toggle_auto_route)
 
-        auto_card = card(self.tr("Auto-Routing"), auto_row)
+        self._auto_route_hint = QLabel(self.tr(
+            "To enable Auto-Routing, uncheck all apps in Choose apps and save."
+        ))
+        self._auto_route_hint.setWordWrap(True)
+        auto_card = card(self.tr("Auto-Routing"), auto_row, self._auto_route_hint)
+        self._refresh_media_routing()
 
         # Volume boost card --------------------------------------------
         # One row per output channel. Game/Chat are always available
@@ -332,6 +342,88 @@ class SinksTab(QWidget):
         layout.addWidget(self.advanced_disclosure)
 
         layout.addStretch(1)
+
+    def _build_media_routing_card(self) -> QWidget:
+        self._route_pending = QTimer(self)
+        self._route_pending.setSingleShot(True)
+        self._route_pending.timeout.connect(self._refresh_media_routing)
+        self._media_apps: list[str] = []
+        self._media_to_media = False
+        self.media_route_status = QLabel()
+        self.media_route_status.setTextFormat(Qt.PlainText)
+        self.media_route_status.setWordWrap(True)
+        self.media_route_btn = QPushButton()
+        self.media_route_btn.clicked.connect(self.toggle_media_routing)
+        actions = QHBoxLayout()
+        self.choose_apps_btn = QPushButton(self.tr("Choose apps…"))
+        self.choose_apps_btn.clicked.connect(self._choose_media_apps)
+        actions.addWidget(self.choose_apps_btn)
+        actions.addWidget(self.media_route_btn)
+        actions.addStretch()
+        shortcut = QPushButton(self.tr("Set up Media shortcut…"))
+        shortcut.clicked.connect(self.configure_media_shortcut.emit)
+        self.media_shortcut_status = QLabel()
+        self.media_shortcut_status.setTextFormat(Qt.PlainText)
+        self.media_shortcut_status.setWordWrap(True)
+        shortcut_row = QHBoxLayout()
+        shortcut_row.addWidget(shortcut)
+        shortcut_row.addWidget(self.media_shortcut_status, 1)
+        return card(self.tr("Selected apps"), self.media_route_status, actions, shortcut_row)
+
+    def on_media_routing_changed(self, apps: list[str], to_media: bool) -> None:
+        self._route_pending.stop()
+        self._media_apps = list(apps)
+        self._media_to_media = to_media
+        self._refresh_media_routing()
+
+    def _refresh_media_routing(self) -> None:
+        broad = self.auto_route_toggle.isChecked()
+        ready = not self._route_pending.isActive()
+        self.auto_route_toggle.setEnabled(ready and (not self._media_apps or broad))
+        self._auto_route_hint.setVisible(bool(self._media_apps) and not broad)
+        self.choose_apps_btn.setEnabled(ready and not broad and self._media_enabled)
+        if not self._media_enabled:
+            text = self.tr("Use Add Media above to switch apps between Game and Media.")
+        elif broad:
+            text = self.tr("Turn off Auto-Routing under Advanced routing and volume to choose apps.")
+        elif not self._media_apps:
+            text = self.tr("Choose apps to switch without changing the system default.")
+        else:
+            names = ", ".join(self._media_apps)
+            text = self.tr("{output}: {apps}").format(
+                output=self.tr("Media") if self._media_to_media else self.tr("Game"),
+                apps=self.fontMetrics().elidedText(names, Qt.ElideRight, 300),
+            )
+        self.media_route_status.setText(text)
+        self.media_route_btn.setText(
+            self.tr("Switch to Game") if self._media_to_media else self.tr("Switch to Media")
+        )
+        self.media_route_btn.setEnabled(
+            ready and not broad and self._media_enabled and bool(self._media_apps)
+        )
+
+    def _choose_media_apps(self) -> None:
+        picker = MediaAppPicker(self._media_apps, self)
+        picker.setAttribute(Qt.WA_DeleteOnClose)
+        picker.accepted.connect(lambda: self._save_media_apps(picker.selected_apps()))
+        picker.open()
+
+    def _save_media_apps(self, apps: list[str]) -> None:
+        if apps != self._media_apps:
+            self._request_media_route(apps, bool(apps) and self._media_to_media)
+
+    def toggle_media_routing(self) -> None:
+        if self._media_apps:
+            self._request_media_route(self._media_apps.copy(), not self._media_to_media)
+
+    def _request_media_route(self, apps: list[str], to_media: bool) -> None:
+        if not self._media_enabled or self.auto_route_toggle.isChecked() or self._route_pending.isActive():
+            return
+        # Commands replace the entire list. Never replay stale apps from a
+        # shortcut while waiting for an edit to be acknowledged.
+        self._route_pending.start(3000)
+        self._refresh_media_routing()
+        self._daemon.send_command("set-media-routing", apps=apps, to_media=to_media)
 
     # ----------------------------------------------------- redirect card
 
@@ -484,6 +576,7 @@ class SinksTab(QWidget):
 
     def on_media_changed(self, enabled: bool) -> None:
         self._media_enabled = enabled
+        self._refresh_media_routing()
         self.media_btn.setText(
             self.tr("Remove Media") if enabled else self.tr("Add Media")
         )
@@ -510,6 +603,7 @@ class SinksTab(QWidget):
         was_blocked = self.auto_route_toggle.blockSignals(True)
         self.auto_route_toggle.setChecked(enabled)
         self.auto_route_toggle.blockSignals(was_blocked)
+        self._refresh_media_routing()
 
     def on_channel_boost_changed(
         self, channel: str, enabled: bool, multiplier_pct: int
@@ -544,6 +638,7 @@ class SinksTab(QWidget):
         self._hdmi_reenable_timer.start(600)
 
     def _toggle_auto_route(self, checked: bool) -> None:
+        self._refresh_media_routing()
         self._daemon.send_command(
             "set-auto-route-browsers", enabled=bool(checked)
         )

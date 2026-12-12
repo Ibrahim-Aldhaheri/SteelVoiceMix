@@ -29,6 +29,10 @@ pub struct DaemonState {
     /// Off by default — opt-in to avoid surprising users.
     #[serde(default)]
     pub auto_route_browsers: bool,
+    #[serde(default)]
+    pub media_apps: Vec<String>,
+    #[serde(default)]
+    pub media_to_media: bool,
     /// When true, EQ filter chains are inserted on Game + Chat at
     /// startup. Toggling this re-runs the loopback-swap dance.
     /// Default ON — most users coming in from Sonar / EasyEffects
@@ -186,6 +190,8 @@ impl Default for DaemonState {
             media_sink_enabled: false,
             hdmi_sink_enabled: false,
             auto_route_browsers: false,
+            media_apps: Vec::new(),
+            media_to_media: false,
             eq_enabled: true,
             eq_state: EqState::default(),
             surround_enabled: default_surround_enabled(),
@@ -210,6 +216,20 @@ impl Default for DaemonState {
     }
 }
 
+#[test]
+fn media_routing_survives_restart_and_old_configs() {
+    for (json, apps, to_media) in [
+        (r#"{"auto_route_browsers":true}"#, vec![], false),
+        (r#"{"media_apps":["Firefox"],"media_to_media":true}"#, vec!["Firefox"], true),
+    ] {
+        let state: DaemonState = serde_json::from_str(json).unwrap();
+        let saved = serde_json::to_value(state).unwrap();
+        assert_eq!(saved["media_apps"], serde_json::json!(apps));
+        assert_eq!(saved["media_to_media"], to_media);
+        assert_eq!(saved["auto_route_browsers"], !to_media);
+    }
+}
+
 fn state_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -228,7 +248,15 @@ pub fn load() -> DaemonState {
     let Ok(contents) = fs::read_to_string(&path) else {
         return DaemonState::default();
     };
-    serde_json::from_str(&contents).unwrap_or_default()
+    let mut state: DaemonState = serde_json::from_str(&contents).unwrap_or_default();
+    if !state.media_apps.is_empty() || state.media_to_media {
+        state.auto_route_browsers = false;
+    }
+    if !crate::protocol::valid_media_apps(&state.media_apps) {
+        state.media_apps.clear();
+        state.media_to_media = false;
+    }
+    state
 }
 
 /// Write state to disk atomically (tmp + rename). Best effort — we only

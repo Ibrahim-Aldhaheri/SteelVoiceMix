@@ -31,6 +31,14 @@ systemctl --user restart steelvoicemix steelvoicemix-gui
 
 ![ChatMix volume overlay](screenshots/dial-overlay.png)
 
+### Switch just your browser between Game and Media
+
+Keep **SteelGame** as the default. In **Sinks**, click **Add Media** if needed. If you enabled automatic routing for all browsers and players, turn it off under **Advanced routing and volume** first.
+
+1. Play something in the browser, open **Choose apps**, check the browser and save. You can also add an idle app by executable name.
+2. Click **Switch to Media** or use **Set up Media shortcut** to assign a separate desktop shortcut. Leave the GUI running in the tray for the shortcut.
+3. Press the same shortcut again to return to **Game**. This affects all matching audio streams, including new tabs, not the system default. The app list and routing choice survive a restart.
+
 ### Tune each output
 
 In **Equalizer**, choose a channel and a preset or adjust the ten bands. The daemon saves each channel’s settings across restarts. **Auto Game EQ** can switch presets for detected games, including games running through Proton.

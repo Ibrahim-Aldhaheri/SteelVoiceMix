@@ -7,10 +7,12 @@ import subprocess
 import urllib.parse
 import webbrowser
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
+    QBoxLayout,
     QComboBox,
+    QFormLayout,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -51,10 +53,8 @@ from ..theme import THEME_MODES, apply_theme, normalize_mode
 from ..widgets import (
     POSITION_DISPLAY,
     card,
-    collapsible_help,
     disclosure,
     labelled_toggle,
-    reflow_into_columns,
 )
 
 log = logging.getLogger(__name__)
@@ -94,6 +94,8 @@ class SettingsTab(QWidget):
         layout.setSpacing(12)
         layout.setContentsMargins(16, 16, 16, 16)
 
+        left, right = QVBoxLayout(), QVBoxLayout()
+
         # Overlay card -------------------------------------------------
         overlay_row, self.overlay_toggle = labelled_toggle(
             self.tr("Show overlay when dial is turned")
@@ -103,7 +105,7 @@ class SettingsTab(QWidget):
 
         position_row = QHBoxLayout()
         pos_lbl = QLabel(self.tr("Position"))
-        pos_lbl.setFixedWidth(80)
+        pos_lbl.setMinimumWidth(80)
         self.position_combo = QComboBox()
         pos_lbl.setBuddy(self.position_combo)
         # Canonical key in itemData (English, used as the persisted
@@ -124,7 +126,7 @@ class SettingsTab(QWidget):
 
         orient_row = QHBoxLayout()
         ori_lbl = QLabel(self.tr("Style"))
-        ori_lbl.setFixedWidth(80)
+        ori_lbl.setMinimumWidth(80)
         self.orient_combo = QComboBox()
         ori_lbl.setBuddy(self.orient_combo)
         for key, display in (("horizontal", "Horizontal"), ("vertical", "Vertical")):
@@ -139,7 +141,7 @@ class SettingsTab(QWidget):
         orient_row.addWidget(ori_lbl)
         orient_row.addWidget(self.orient_combo, 1)
 
-        layout.addWidget(card(self.tr("Overlay"), overlay_row, position_row, orient_row))
+        left.addWidget(card(self.tr("Overlay"), overlay_row, position_row, orient_row))
 
         # Appearance card ---------------------------------------------
         # Auto = follow the system colour scheme (Qt 6.5+ honours the
@@ -148,7 +150,7 @@ class SettingsTab(QWidget):
         # propagates everywhere the QSS uses palette(...) refs.
         theme_row = QHBoxLayout()
         theme_lbl = QLabel(self.tr("Theme"))
-        theme_lbl.setFixedWidth(80)
+        theme_lbl.setMinimumWidth(80)
         self.theme_combo = QComboBox()
         theme_lbl.setBuddy(self.theme_combo)
         for key, display in (
@@ -185,7 +187,7 @@ class SettingsTab(QWidget):
         from ..widgets import alpha_badge as _badge
         lang_row = QHBoxLayout()
         lang_lbl = QLabel(self.tr("Language"))
-        lang_lbl.setFixedWidth(80)
+        lang_lbl.setMinimumWidth(80)
         # BETA marker: only English + Arabic exist, and Arabic
         # coverage is partial — many strings still fall back to
         # English. Visually marking the row matches the user's
@@ -223,7 +225,7 @@ class SettingsTab(QWidget):
             "color: palette(text);"
         )
 
-        layout.addWidget(card(
+        right.addWidget(card(
             self.tr("Appearance"), theme_row, theme_help, lang_row, lang_help,
         ))
 
@@ -248,7 +250,7 @@ class SettingsTab(QWidget):
         )
         self.start_min_toggle.toggled.connect(self._toggle_start_minimized)
 
-        layout.addWidget(card(self.tr("Startup"), autostart_row, start_min_row))
+        left.addWidget(card(self.tr("Startup"), autostart_row, start_min_row))
 
         # Shortcut card -----------------------------------------------
         # Keep the manual command as a fallback for desktops without portal support.
@@ -265,26 +267,25 @@ class SettingsTab(QWidget):
         self.global_shortcut_status.setTextFormat(Qt.PlainText)
         self.global_shortcut_status.setWordWrap(True)
 
-        cmd_row = QHBoxLayout()
         cmd_lbl = QLabel("<code>steelvoicemix-cli sink cycle</code>")
         cmd_lbl.setTextFormat(Qt.RichText)
+        cmd_lbl.setWordWrap(True)
         cmd_lbl.setStyleSheet(
             "font-family: monospace; padding: 4px 8px; "
             "background: palette(base); border-radius: 4px;"
         )
         copy_cmd_btn = QPushButton(self.tr("Copy command"))
-        copy_cmd_btn.setMaximumWidth(160)
         copy_cmd_btn.clicked.connect(self._copy_sink_cycle_cmd)
-        cmd_row.addWidget(cmd_lbl, 1)
-        cmd_row.addWidget(copy_cmd_btn, 0)
 
         # Exclude-from-cycle multi-select. Discord-on-SteelChat is
         # the canonical use case — cycling away from SteelChat
         # mid-game is a footgun.
         exclude_row = QHBoxLayout()
         exclude_lbl = QLabel(self.tr("Exclude"))
-        exclude_lbl.setFixedWidth(80)
-        exclude_row.addWidget(exclude_lbl)
+        exclude_lbl.setMinimumWidth(80)
+        excludes_form = QFormLayout()
+        excludes_form.setRowWrapPolicy(QFormLayout.WrapLongRows)
+        excludes_form.addRow(exclude_lbl, exclude_row)
         self._cycle_exclude_checkboxes: dict[str, QCheckBox] = {}
         for sink in ("SteelGame", "SteelChat", "SteelMedia", "SteelHDMI"):
             cb = QCheckBox(self.tr(sink.removeprefix("Steel")))
@@ -294,7 +295,7 @@ class SettingsTab(QWidget):
             self._cycle_exclude_checkboxes[sink] = cb
         exclude_row.addStretch(1)
 
-        guide_row, guide = collapsible_help(
+        guide = QLabel(
             self.tr(
                 "<b>How to bind a system-wide shortcut</b><br>"
                 "<b>KDE Plasma:</b> System Settings → Shortcuts → "
@@ -307,14 +308,19 @@ class SettingsTab(QWidget):
                 "<b>Other DEs:</b> the equivalent menu — bind any "
                 "key combo to run that command. Fires while any "
                 "app (game, browser) has focus, unlike Qt shortcuts."
-            ),
-            label=self.tr("Desktop shortcut steps"),
+            )
         )
+        guide.setObjectName("help-text")
         guide.setTextFormat(Qt.RichText)
+        guide.setWordWrap(True)
+        fallback = disclosure(
+            self.tr("Manual shortcut fallback (CLI)"), cmd_lbl, copy_cmd_btn, guide,
+        )
+        fallback.layout().setContentsMargins(0, 0, 0, 0)
 
-        layout.addWidget(card(
+        right.addWidget(card(
             self.tr("Default-sink Cycle Shortcut"),
-            setup_button, self.global_shortcut_status, cmd_row, exclude_row, guide_row, guide,
+            setup_button, self.global_shortcut_status, excludes_form, fallback,
         ))
 
         # Notifications card -------------------------------------------
@@ -368,7 +374,7 @@ class SettingsTab(QWidget):
         )
         self.auto_eq_notif_toggle.toggled.connect(self._toggle_auto_eq_notif)
 
-        layout.addWidget(card(
+        left.addWidget(card(
             self.tr("Notifications"),
             minimize_row,
             daemon_notif_row,
@@ -405,7 +411,7 @@ class SettingsTab(QWidget):
         )
         profile_help.setWordWrap(True)
 
-        layout.addWidget(
+        left.addWidget(
             card(self.tr("Audio Profiles"), profile_row, profile_btns, profile_help)
         )
 
@@ -531,13 +537,52 @@ class SettingsTab(QWidget):
                 "Release-channel tools, diagnostics, and reset actions."
             ),
         )
-        layout.addWidget(self.maintenance_disclosure)
+        right.addWidget(self.maintenance_disclosure)
 
-        # Settings is a set of independent groups with no reading order,
-        # so it reflows into two columns. Single-column meant scrolling
-        # past six cards to reach Reset on a window wide enough to show
-        # them all side by side.
-        reflow_into_columns(layout, columns=2)
+        # Keep a stable focus order and let each column pack its own cards.
+        self._columns = QHBoxLayout()
+        for column in (left, right):
+            column.setSpacing(12)
+            self._columns.addLayout(column, 1)
+        layout.addLayout(self._columns)
+        layout.addStretch(1)
+
+        left.addStretch(1)
+        right.addStretch(1)
+
+        for row in (overlay_row, autostart_row, start_min_row, minimize_row,
+                    daemon_notif_row, auto_eq_row):
+            row.itemAt(0).widget().setWordWrap(True)
+
+    def _column_minimum(self) -> int:
+        return max(self._columns.itemAt(i).minimumSize().width() for i in range(2))
+
+    def minimumSizeHint(self):
+        # Let QScrollArea shrink us past the two-column layout's minimum
+        # so resizeEvent gets a chance to stack the columns.
+        hint = super().minimumSizeHint()
+        margins = self.layout().contentsMargins()
+        hint.setWidth(self._column_minimum() + margins.left() + margins.right())
+        return hint
+
+    def _reflow(self) -> None:
+        # Allow for readable lines as well as the widest unbreakable control.
+        column_width = max(self._column_minimum(), 36 * self.fontMetrics().horizontalAdvance("M"))
+        available = self.layout().contentsRect().width() - self._columns.spacing()
+        wide = available >= 2 * column_width
+        direction = QBoxLayout.LeftToRight if wide else QBoxLayout.TopToBottom
+        if self._columns.direction() != direction:
+            self._columns.setDirection(direction)
+            for i in range(2):
+                self._columns.setStretch(i, int(wide))
+
+    def event(self, event):
+        result = super().event(event)
+        # Font/style and disclosure changes can resize controls without
+        # changing the viewport. Wait for their updated layout metrics.
+        if event.type() in (QEvent.Resize, QEvent.LayoutRequest) and hasattr(self, "_columns"):
+            self._reflow()
+        return result
 
     # --------------------------------------------------------------- handlers
 

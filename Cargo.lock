@@ -464,7 +464,7 @@ dependencies = [
 
 [[package]]
 name = "steelvoicemix"
-version = "0.4.3-beta.9"
+version = "0.4.4-beta.1"
 dependencies = [
  "ctrlc",
  "env_logger",

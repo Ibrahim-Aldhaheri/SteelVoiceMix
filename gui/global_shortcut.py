@@ -17,6 +17,7 @@ IFACE = 'org.freedesktop.portal.GlobalShortcuts'
 REQUEST = 'org.freedesktop.portal.Request'
 SESSION = 'org.freedesktop.portal.Session'
 ACTION = 'cycle-default-output'
+MEDIA = 'toggle-media-routing'
 
 
 def _token():
@@ -27,6 +28,9 @@ class GlobalCycleShortcut(QObject):
     status = Signal(str)
     activated = Signal()
     bound = Signal(bool)
+    media_status = Signal(str)
+    media_activated = Signal()
+    media_bound = Signal(bool)
 
     def __init__(self, parent=None, *, connection=None):
         super().__init__(parent)
@@ -38,7 +42,9 @@ class GlobalCycleShortcut(QObject):
         self._request_sub = 0
         self._subs = []
         self._generation = 0
-        self._active = False
+        self._active = set()
+        self._known = set()
+        self._target = ACTION
 
     def _call(self, path, iface, method, params, callback=None):
         self._bus.call(BUS, path, iface, method, params, None,
@@ -71,10 +77,10 @@ class GlobalCycleShortcut(QObject):
             else:
                 self.close()
                 if code == 1:
-                    self.status.emit(self.tr('Shortcut request cancelled.'))
-                    self.bound.emit(False)
+                    self._report(self.tr('Shortcut request cancelled.'))
+                    self._failed()
                 else:
-                    self.status.emit(self.tr('The desktop could not complete the shortcut request.'))
+                    self._report(self.tr('The desktop could not complete the shortcut request.'))
 
         def subscribe(path):
             return self._bus.signal_subscribe(BUS, REQUEST, 'Response', path, None, 0, response)
@@ -86,9 +92,9 @@ class GlobalCycleShortcut(QObject):
                 if generation == self._generation and self._request_path == expected:
                     self._end_request()
                     self.close()
-                    self.status.emit(str(exc))
+                    self._report(str(exc))
                     if Gio.DBusError.get_remote_error(exc) == 'org.freedesktop.portal.Error.NotAllowed':
-                        self.bound.emit(False)
+                        self._failed()
                 return
             if generation != self._generation and not completed:
                 # Early Close may have reached the service before object export.
@@ -110,32 +116,50 @@ class GlobalCycleShortcut(QObject):
         self._request_sub = 0
         self._request_path = None
 
+    def _report(self, text):
+        (self.media_status if self._target == MEDIA else self.status).emit(text)
+
+    def _failed(self):
+        (self.media_bound if self._target == MEDIA else self.bound).emit(False)
+        if self._interactive and self._known:
+            # Cancelling a second binding must not drop the original one.
+            self.restore()
+
     def restore(self):
-        self._start(False)
+        self._start(None)
 
     def configure(self):
-        self._start(True)
+        self._start(ACTION)
 
-    def _start(self, interactive):
+    def configure_media(self):
+        self._start(MEDIA)
+
+    def _start(self, target):
+        if self._request_path or self._registering:
+            return
+        self._target = target or ACTION
         if Gio is None:
-            self.status.emit(self.tr('Global shortcuts require Python Gio.'))
+            self._report(self.tr('Global shortcuts require Python Gio.'))
             return
         if self._bus is None:
             try:
                 self._bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             except GLib.Error as exc:
-                self.status.emit(str(exc))
+                self._report(str(exc))
                 return
-        if self._request_path or self._registering:
-            return
-        if self._active:
-            if interactive:
+        if self._session:
+            if not target:
+                return
+            if target in self._known:
                 self._configure_existing()
-            return
+                return
+            # BindShortcuts is allowed only once per session. KDE replaces
+            # the entire action list, so carry forward existing bindings.
+            self.close()
         self._subs.append(self._bus.signal_subscribe(
             'org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
             '/org/freedesktop/DBus', BUS, 0, self._owner_changed))
-        self._interactive = interactive
+        self._interactive = target is not None
         if self._registration_done:
             self._create_session()
             return
@@ -174,7 +198,7 @@ class GlobalCycleShortcut(QObject):
             self._end_request()
             self._session = None
             self.close()
-            self.status.emit(self.tr('The desktop shortcut service stopped.'))
+            self._report(self.tr('The desktop shortcut service stopped.'))
 
     def _configure_existing(self):
         generation = self._generation
@@ -186,9 +210,9 @@ class GlobalCycleShortcut(QObject):
                 if generation != self._generation:
                     return
                 if Gio.DBusError.get_remote_error(exc) == 'org.freedesktop.DBus.Error.UnknownMethod':
-                    self.status.emit(self.tr('Change this shortcut in your desktop keyboard settings.'))
+                    self._report(self.tr('Change this shortcut in your desktop keyboard settings.'))
                 else:
-                    self.status.emit(str(exc))
+                    self._report(str(exc))
 
         self._call(ROOT, IFACE, 'ConfigureShortcuts', GLib.Variant('(osa{sv})', (self._session, '', {})), replied)
 
@@ -200,19 +224,25 @@ class GlobalCycleShortcut(QObject):
         if not self._interactive:
             self._request('ListShortcuts', '(oa{sv})', (self._session,), {}, self._listed)
             return
-        shortcut = (ACTION, {'description': GLib.Variant('s', self.tr('Cycle default audio output'))})
-        self._request('BindShortcuts', '(oa(sa{sv})sa{sv})', (self._session, [shortcut], ''), {}, self._listed)
+        descriptions = {
+            ACTION: self.tr('Cycle default audio output'),
+            MEDIA: self.tr('Switch selected apps between Game and Media'),
+        }
+        shortcuts = [(key, {'description': GLib.Variant('s', label)})
+                     for key, label in descriptions.items()
+                     if key == self._target or key in self._known]
+        self._request('BindShortcuts', '(oa(sa{sv})sa{sv})', (self._session, shortcuts, ''), {}, self._listed)
 
     def _activated(self, bus, sender, path, iface, member, params):
         session, action, _, _ = params.unpack()
-        if self._active and session == self._session and action == ACTION:
-            self.activated.emit()
+        if session == self._session and action in self._active:
+            (self.media_activated if action == MEDIA else self.activated).emit()
 
     def _closed(self, bus, sender, path, iface, member, params):
         if path == self._session:
             self._session = None
             self.close()
-            self.status.emit(self.tr('The desktop closed the shortcut session.'))
+            self._report(self.tr('The desktop closed the shortcut session.'))
 
     def _changed(self, bus, sender, path, iface, member, params):
         session, shortcuts = params.unpack()
@@ -220,14 +250,20 @@ class GlobalCycleShortcut(QObject):
             self._listed({'shortcuts': shortcuts})
 
     def _listed(self, results):
-        shortcut = dict(results['shortcuts']).get(ACTION)
-        self._active = shortcut is not None
-        if self._active:
-            self.status.emit(shortcut.get('trigger_description') or self.tr('Shortcut registered.'))
-        else:
+        entries = dict(results['shortcuts'])
+        previous = self._known
+        self._known = entries.keys() & {ACTION, MEDIA}
+        # KDE keeps declined shortcuts with an explicitly empty trigger.
+        self._active = {key for key in self._known if entries[key].get('trigger_description') != ''}
+        for key, status, bound in ((ACTION, self.status, self.bound),
+                                   (MEDIA, self.media_status, self.media_bound)):
+            if key in self._active:
+                status.emit(entries[key].get('trigger_description') or self.tr('Shortcut registered.'))
+            elif key in previous or key in self._known or (self._interactive and key == self._target):
+                status.emit(self.tr('No shortcut assigned.'))
+            bound.emit(key in self._active)
+        if not self._known:
             self.close()
-            self.status.emit(self.tr('No output shortcut is registered.'))
-        self.bound.emit(self._active)
 
     def close(self):
         self._generation += 1
@@ -240,5 +276,5 @@ class GlobalCycleShortcut(QObject):
         if self._session:
             self._call(self._session, SESSION, 'Close', None)
         self._end_request()
-        self._active = False
+        self._active.clear()
         self._session = None
