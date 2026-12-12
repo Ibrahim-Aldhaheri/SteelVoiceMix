@@ -40,7 +40,7 @@ from .surround_model import (
 )
 from .widgets import ACCENT, ON_ACCENT
 
-_SPEAKER_R = 20  # speaker marker radius (px)
+_SPEAKER_R = 15  # speaker marker radius (px)
 # Delay after the last keyboard step before committing to the daemon,
 # so holding an arrow key is one respawn, not a storm.
 _COMMIT_DELAY_MS = 300
@@ -168,7 +168,7 @@ class SurroundStage(QWidget):
         if not ch.positional:
             # LFE: park below the listener, out far enough not to merge
             # with the listener head.
-            return QPointF(c.x(), c.y() + self._max_radius() * 0.42)
+            return QPointF(c.x() - self._max_radius(), c.y() + self._max_radius())
         frac = db_to_fraction(ch.gain_db)
         r = frac * self._max_radius()
         theta = math.radians(ch.azimuth - 90.0)
@@ -232,7 +232,7 @@ class SurroundStage(QWidget):
         p.drawEllipse(c, 14, 14)
         p.setPen(QPen(text_col, 2))
         p.drawLine(c, QPointF(c.x(), c.y() - 20))
-        p.setPen(QPen(faint, 1))
+        p.setPen(QPen(text_col, 1))
         p.setFont(f0)
         p.drawText(
             QRectF(c.x() - 40, c.y() - maxr - 15, 80, 13),
@@ -259,8 +259,8 @@ class SurroundStage(QWidget):
             p.setBrush(self.palette().button().color())
             edge = self.palette().mid().color()
         else:
-            p.setBrush(QColor(ACCENT))
-            edge = QColor(ACCENT)
+            p.setBrush(QColor(ACCENT) if selected or is_solo else self.palette().button().color())
+            edge = self.palette().mid().color()
 
         # Selection = accent ring (not the orange warning colour); solo
         # gets an extra outer halo; test pulses a wider ring.
@@ -278,7 +278,7 @@ class SurroundStage(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(sp, r + 6, r + 6)
 
-        fg = QColor(ON_ACCENT) if active else self.palette().placeholderText().color()
+        fg = QColor(ON_ACCENT) if active and (selected or is_solo) else self.palette().text().color()
         p.setPen(QPen(fg, 1))
         f = QFont(self.font()); f.setBold(True)
         p.setFont(f)
@@ -287,6 +287,8 @@ class SurroundStage(QWidget):
             QRectF(sp.x() - _SPEAKER_R, sp.y() - _SPEAKER_R, _SPEAKER_R * 2, _SPEAKER_R * 2),
             Qt.AlignCenter, ch.short or ch.label,
         )
+        if not (ch.muted or is_solo or abs(ch.gain_db) >= 0.05):
+            return  # The level control already shows the exact value.
         cap = self.tr("muted") if ch.muted else self.tr("solo") if is_solo else f"{ch.gain_db:+.0f} dB"
         p.setPen(QPen(self.palette().text().color(), 1))
         f2 = QFont(self.font()); f2.setPointSizeF(max(7.0, f2.pointSizeF() - 1))

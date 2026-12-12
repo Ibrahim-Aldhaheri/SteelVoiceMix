@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from .about import make_about_dialog
 from .daemon_client import DaemonClient, DaemonSignals
 from .hrir_default import bundled_default_path, has_default
+from . import sink_cycle
 from .overlay import DialOverlay
 from .settings import (
     DISPLAY_NAME,
@@ -106,6 +107,14 @@ class MixerGUI(QMainWindow):
         )
 
         self._build_ui()
+        from .global_shortcut import GlobalCycleShortcut
+        self.global_shortcut = GlobalCycleShortcut(self)
+        self.settings_tab.configure_global_shortcut.connect(self.global_shortcut.configure)
+        self.global_shortcut.status.connect(self.settings_tab.global_shortcut_status.setText)
+        self.global_shortcut.activated.connect(self._cycle_output)
+        self.global_shortcut.bound.connect(self._global_shortcut_bound)
+        if self.settings.get("global_cycle_shortcut_enabled"):
+            self.global_shortcut.restore()
         self._wire_daemon_signals()
         if self.has_tray:
             self._build_tray()
@@ -123,6 +132,16 @@ class MixerGUI(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._cleanup_on_quit)
+
+    def _cycle_output(self) -> None:
+        sink_cycle.cycle_default_sink(self.settings.get("default_sink_cycle_exclude"))
+
+    def _global_shortcut_bound(self, bound: bool) -> None:
+        if bound and (not self.settings.get("global_cycle_shortcut_enabled")
+                      or self.settings.get("default_sink_cycle_enabled")):
+            self.settings["default_sink_cycle_enabled"] = False
+            self.settings["global_cycle_shortcut_enabled"] = True
+            save_settings(self.settings)
 
     # ---------------------------------------------------------------- layout
 
@@ -626,6 +645,10 @@ class MixerGUI(QMainWindow):
         if getattr(self, "_cleanup_done", False):
             return
         self._cleanup_done = True
+        try:
+            self.global_shortcut.close()
+        except Exception:
+            log.exception("Could not close the global shortcut session")
         # Stop the voice-test loopback if it was left on so a
         # restart of the app doesn't leave an orphaned subprocess.
         try:

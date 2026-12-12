@@ -210,3 +210,28 @@ def test_test_tone_blocked_when_surround_off(window, qapp):
     sent.clear()
     sur._on_test()
     assert not any(c == "surround-test-tone" for c, _ in sent)
+
+
+def test_profile_to_speaker_test(window, qapp):
+    from gui.hrir_default import bundled_default_path
+
+    win, sent = window
+    win._go_to_page("surround")
+    tab = win.surround_tab
+    tab.default_btn.click()
+    path = str(bundled_default_path())
+    assert ("set-surround-hrir", {"path": path}) in sent
+    win.signals.surround_hrir_changed.emit(path)
+    assert not tab.test_btn.isEnabled()
+    tab.enable_toggle.click()
+    assert ("set-surround-enabled", {"enabled": True}) in sent
+    win.signals.surround_enabled_changed.emit(True)
+    tab.speaker_combo.setCurrentIndex(tab.speaker_combo.findData("fr"))
+    tab.test_btn.click()
+    assert ("surround-test-tone", {"channel": "fr"}) in sent
+    tab.stage.set_selected("lfe")
+    assert tab.speaker_combo.currentData() == "lfe"
+    tab.clear_btn.click()
+    assert ("set-surround-hrir", {"path": None}) in sent
+    win.signals.surround_hrir_changed.emit("")
+    assert tab.default_btn.isVisible() and not tab.enable_toggle.isChecked()

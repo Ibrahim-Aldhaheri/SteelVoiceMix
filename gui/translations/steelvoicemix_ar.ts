@@ -719,7 +719,24 @@
     </message>
 </context>
 <context>
+    <name>GlobalCycleShortcut</name>
+    <message><source>Cycle default audio output</source><translation>التبديل بين مخارج الصوت الافتراضية</translation></message>
+    <message><source>Shortcut request cancelled.</source><translation>أُلغي طلب الاختصار.</translation></message>
+    <message><source>The desktop could not complete the shortcut request.</source><translation>تعذّر على سطح المكتب إكمال طلب الاختصار.</translation></message>
+    <message><source>Global shortcuts require Python Gio.</source><translation>تتطلب اختصارات النظام مكتبة Python Gio.</translation></message>
+    <message><source>The desktop shortcut service stopped.</source><translation>توقفت خدمة اختصارات سطح المكتب.</translation></message>
+    <message><source>Change this shortcut in your desktop keyboard settings.</source><translation>غيّر هذا الاختصار من إعدادات لوحة المفاتيح في سطح المكتب.</translation></message>
+    <message><source>The desktop closed the shortcut session.</source><translation>أغلق سطح المكتب جلسة الاختصار.</translation></message>
+    <message><source>Shortcut registered.</source><translation>سُجّل الاختصار.</translation></message>
+    <message><source>No output shortcut is registered.</source><translation>لم يُسجّل اختصار لتبديل مخرج الصوت.</translation></message>
+</context>
+<context>
     <name>SurroundTab</name>
+    <message><source>Built-in profile</source><translation>الملف المدمج</translation></message>
+    <message><source>None selected</source><translation>لم يُحدّد ملف</translation></message>
+    <message><source>Test speaker</source><translation>اختبار السماعة</translation></message>
+    <message><source>For 5.1 or 7.1 audio on headphones, start with the built-in profile or choose a WAV file.</source><translation>لسماع صوت 5.1 أو 7.1 عبر سماعات الرأس، استخدم الملف المدمج أو اختر ملف WAV.</translation></message>
+    <message><source>Surround is off. You can edit speaker levels now or turn it on to listen.</source><translation>الصوت المحيطي متوقف. يمكنك ضبط مستويات السماعات الآن أو تشغيله للاستماع.</translation></message>
     <message>
         <source>Pick an HRIR file to enable surround.</source>
         <translation>اختر ملف HRIR لتفعيل الصوت المحيطي.</translation>
@@ -910,6 +927,26 @@ This notice only shows once.</source>
     <message>
         <source>When enabled, the app launches hidden in the tray instead of opening its window. Click the tray icon to bring the window up. Ignored on sessions without a system tray (the app shows normally).</source>
         <translation>عند التفعيل، يبدأ التطبيق مخفيًا في شريط النظام بدلاً من فتح نافذته. انقر أيقونة شريط النظام لإظهار النافذة. يُتجاهل في الجلسات التي لا تحتوي شريط نظام (يظهر التطبيق طبيعيًا).</translation>
+    </message>
+    <message>
+        <source>Set up system-wide shortcut…</source>
+        <translation>إعداد اختصار على مستوى النظام…</translation>
+    </message>
+    <message>
+        <source>Choose a shortcut in your desktop’s permission dialog. If you already bound the command below, use only one binding.</source>
+        <translation>اختر اختصارًا من نافذة الأذونات في سطح المكتب. إذا كنت قد خصّصت اختصارًا للأمر أدناه، فاستخدم أحد الاختصارين فقط.</translation>
+    </message>
+    <message>
+        <source>Default-sink Cycle Shortcut</source>
+        <translation>اختصار التبديل بين مخارج الصوت</translation>
+    </message>
+    <message>
+        <source>Copy command</source>
+        <translation>نسخ الأمر</translation>
+    </message>
+    <message>
+        <source>Desktop shortcut steps</source>
+        <translation>خطوات إعداد اختصار سطح المكتب</translation>
     </message>
     <message>
         <source>Cycle default sink shortcut</source>

@@ -1,8 +1,8 @@
 """Default-sink cycler.
 
 Used by the Sinks tab's 'Cycle default sink' button and by the
-QShortcut wired in MixerGUI when the user has the cycle shortcut
-enabled in Settings. Reads `pactl list sinks short` to find which
+desktop shortcut registered through the GlobalShortcuts portal.
+Reads `pactl list sinks short` to find which
 SteelVoiceMix virtual sinks are currently loaded, then advances
 the system default to the next one in a fixed order:
 

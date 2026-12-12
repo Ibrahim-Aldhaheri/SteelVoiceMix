@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
@@ -45,10 +44,8 @@ from ..widgets import (
     ACCENT,
     NoWheelComboBox,
     card,
-    collapsible_help,
     help_text,
     labelled_toggle,
-    notice,
     section_title,
     themed_icon,
 )
@@ -74,72 +71,28 @@ class SurroundTab(QWidget):
         layout.setSpacing(12)
         layout.setContentsMargins(16, 16, 16, 16)
 
-        # --- What it does + on/off ---
-        intro = help_text(
-            self.tr(
-                "Makes 5.1 and 7.1 games and movies sound like they come "
-                "from around you, on ordinary headphones. Stereo music and "
-                "calls are left unchanged."
-            )
-        )
-        tech_row, tech_body = collapsible_help(
-            self.tr(
-                "Technically: apps see a SteelSurround 7.1 output; PipeWire "
-                "convolves each channel with an HRIR (head-related impulse "
-                "response) file and mixes the result to binaural stereo. "
-                "The direction of each channel is fixed by that file — the "
-                "stage below adjusts each channel's level, not its "
-                "direction. HeSuVi-format WAVs work; personalise with "
-                "Impulcifer for tighter positioning."
-            ),
-            label=self.tr("Virtual Surround"),
-        )
-        toggle_row, self.enable_toggle = labelled_toggle(
-            self.tr("Turn on virtual surround"),
-        )
+        toggle_row, self.enable_toggle = labelled_toggle(self.tr("Virtual surround"))
         self.enable_toggle.setEnabled(False)
         self.enable_toggle.toggled.connect(self._on_toggled)
-        self.status_label = help_text(self.tr("Choose a sound profile below first."))
-        layout.addWidget(card(
-            None, tech_row, tech_body, intro, toggle_row, self.status_label,
-        ))
+        self.status_label = help_text("")
 
-        self.setup_intro = notice(self.tr(
-            "Set up surround in three short steps: 1) choose a sound profile, "
-            "2) turn on virtual surround, 3) send a 5.1 or 7.1 app to "
-            "SteelSurround. Speaker directions come from the profile and stay fixed."
-        ))
-        layout.addWidget(self.setup_intro)
-
-        # --- Sound profile ---
-        profile_help = help_text(
-            self.tr(
-                "Surround needs a sound profile that sets how audio reaches "
-                "your ears — and fixes each channel's direction. Use the "
-                "built-in one to get started, or load your own."
-            )
-        )
-        path_row = QHBoxLayout()
-        path_label = QLabel(self.tr("Selected profile"))
-        self.path_edit = QLineEdit()
-        self.path_edit.setReadOnly(True)
-        self.path_edit.setPlaceholderText(self.tr("No profile selected"))
-        self.path_edit.setMinimumWidth(200)
-        path_label.setBuddy(self.path_edit)
-        path_row.addWidget(path_label)
-        path_row.addWidget(self.path_edit, 1)
+        profile_row = QHBoxLayout()
+        profile_row.addWidget(QLabel(self.tr("Sound profile")))
+        self.profile_name = QLabel()
+        self.profile_name.setTextFormat(Qt.PlainText)
+        self.profile_name.setWordWrap(True)
+        profile_row.addWidget(self.profile_name, 1)
+        actions = QHBoxLayout()
         self.default_btn = QPushButton(self.tr("Use built-in profile"))
-        self.default_btn.setProperty("cta", True)
         self.default_btn.clicked.connect(self._on_use_default)
-        path_row.addWidget(self.default_btn)
         self.browse_btn = QPushButton(self.tr("Choose file…"))
         self.browse_btn.clicked.connect(self._on_browse)
-        path_row.addWidget(self.browse_btn)
         self.clear_btn = QPushButton(self.tr("Remove"))
         self.clear_btn.clicked.connect(self._on_clear)
-        self.clear_btn.setEnabled(False)
-        path_row.addWidget(self.clear_btn)
-        layout.addWidget(card(self.tr("Sound profile"), profile_help, path_row))
+        for btn in (self.default_btn, self.browse_btn, self.clear_btn):
+            actions.addWidget(btn)
+        actions.addStretch()
+        layout.addWidget(card(None, toggle_row, self.status_label, profile_row, actions))
 
         # --- Stage editor ---
         self._stage_card = self._build_stage_card()
@@ -148,6 +101,7 @@ class SurroundTab(QWidget):
 
         layout.addStretch(1)
 
+        self.on_hrir_changed("")
         self._load_profile_for_device()
 
     # ----------------------------------------------------------- stage UI
@@ -177,9 +131,14 @@ class SurroundTab(QWidget):
         panel = QVBoxLayout()
         panel.setSpacing(8)
         panel.addWidget(section_title(self.tr("Selected speaker")))
-        self.sel_name = QLabel(self.tr("Center"))
-        self.sel_name.setStyleSheet("font-size: 14px; font-weight: bold;")
-        panel.addWidget(self.sel_name)
+        self.speaker_combo = NoWheelComboBox()
+        self.speaker_combo.setAccessibleName(self.tr("Selected speaker"))
+        for key, channel in self.stage.channels().items():
+            self.speaker_combo.addItem(self.tr(channel.label), key)
+        self.speaker_combo.currentIndexChanged.connect(
+            lambda index: self.stage.set_selected(self.speaker_combo.itemData(index))
+        )
+        panel.addWidget(self.speaker_combo)
 
         level_row = QHBoxLayout()
         level_row.addWidget(QLabel(self.tr("Level")))
@@ -199,7 +158,7 @@ class SurroundTab(QWidget):
         self.solo_btn = QPushButton(self.tr("Solo"))
         self.solo_btn.setCheckable(True)
         self.solo_btn.toggled.connect(self._on_solo_toggled)
-        self.test_btn = QPushButton(self.tr("Test"))
+        self.test_btn = QPushButton(self.tr("Test speaker"))
         self.test_btn.setIcon(themed_icon("media-playback-start"))
         self.test_btn.setProperty("themeIconNames", ["media-playback-start"])
         self.test_btn.clicked.connect(self._on_test)
@@ -264,17 +223,7 @@ class SurroundTab(QWidget):
         grid.setColumnStretch(1, 2)
         grid_w = QWidget(); grid_w.setLayout(grid)
 
-        # Shown when a profile is set but surround is off, so the user
-        # knows their edits are saved but not yet audible.
-        self.off_notice = notice(
-            self.tr(
-                "Virtual surround is off — your changes are saved, but turn "
-                "it on above to hear them."
-            )
-        )
-        self.off_notice.setVisible(False)
-
-        c = card(self.tr("Speaker levels"), self.off_notice, grid_w, tools)
+        c = card(self.tr("Speaker levels"), tools, grid_w)
         self._sync_panel()
         return c
 
@@ -285,16 +234,19 @@ class SurroundTab(QWidget):
         was = self.enable_toggle.blockSignals(True)
         self.enable_toggle.setChecked(enabled)
         self.enable_toggle.blockSignals(was)
-        self.off_notice.setVisible(bool(self._hrir_path) and not enabled)
+        self._sync_panel()
         self._refresh_status_label()
 
     def on_hrir_changed(self, path: str) -> None:
         self._hrir_path = path
-        self.path_edit.setText(path)
-        self.clear_btn.setEnabled(bool(path))
+        builtin = bool(path) and os.path.normpath(path) == str(bundled_default_path())
+        self.profile_name.setText(self.tr("Built-in profile") if builtin else
+                                  os.path.basename(path) or self.tr("None selected"))
+        self.profile_name.setToolTip(path)
+        self.clear_btn.setVisible(bool(path))
+        self.default_btn.setVisible(not builtin)
         self.enable_toggle.setEnabled(bool(path))
         self._stage_card.setVisible(bool(path))
-        self.setup_intro.setVisible(not bool(path))
         self.default_btn.setProperty("cta", not bool(path))
         self.default_btn.style().unpolish(self.default_btn)
         self.default_btn.style().polish(self.default_btn)
@@ -477,11 +429,13 @@ class SurroundTab(QWidget):
         self.level_spin.setEnabled(has)
         self.mute_btn.setEnabled(has)
         self.solo_btn.setEnabled(has)
-        self.test_btn.setEnabled(has)
+        self.test_btn.setEnabled(has and self._enabled)
+        self.test_btn.setToolTip("" if self._enabled else self.tr("Turn on virtual surround to hear the test tone."))
         if not ch:
-            self.sel_name.setText(self.tr("None"))
             return
-        self.sel_name.setText(self.tr(ch.label))
+        was = self.speaker_combo.blockSignals(True)
+        self.speaker_combo.setCurrentIndex(self.speaker_combo.findData(key))
+        self.speaker_combo.blockSignals(was)
         # Give the action buttons speaker context for screen readers.
         for btn, verb in (
             (self.mute_btn, self.tr("Mute")),
@@ -537,7 +491,7 @@ class SurroundTab(QWidget):
 
     def _refresh_status_label(self) -> None:
         if not self._hrir_path:
-            self.status_label.setText(self.tr("Choose a sound profile below first."))
+            self.status_label.setText(self.tr("For 5.1 or 7.1 audio on headphones, start with the built-in profile or choose a WAV file."))
             self.status_label.setStyleSheet("")
         elif self._enabled:
             self.status_label.setText(
@@ -548,7 +502,7 @@ class SurroundTab(QWidget):
             )
         else:
             self.status_label.setText(
-                self.tr("Profile ready — flip the switch to turn it on.")
+                self.tr("Surround is off. You can edit speaker levels now or turn it on to listen.")
             )
             self.status_label.setStyleSheet("")
 
