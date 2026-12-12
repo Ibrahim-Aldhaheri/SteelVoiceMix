@@ -7,7 +7,7 @@ import subprocess
 import urllib.parse
 import webbrowser
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -61,6 +61,8 @@ log = logging.getLogger(__name__)
 
 
 class SettingsTab(QWidget):
+    configure_global_shortcut = Signal()
+
     def __init__(
         self,
         settings: dict,
@@ -249,17 +251,19 @@ class SettingsTab(QWidget):
         layout.addWidget(card(self.tr("Startup"), autostart_row, start_min_row))
 
         # Shortcut card -----------------------------------------------
-        # The default-sink cycle is exposed as a CLI binary
-        # (`steelvoicemix-cli sink cycle`) the user can bind in their
-        # desktop environment's keyboard settings. Earlier versions
-        # tried registering a Qt-internal shortcut here, but Qt
-        # shortcuts only fire while the app has focus — useless when
-        # the user is in a fullscreen game. Replaced with a guide
-        # pointing at the OS-level binding, plus a copy-to-clipboard
-        # button for the command.
+        # Keep the manual command as a fallback for desktops without portal support.
         from PySide6.QtWidgets import QCheckBox
         excludes = self._settings.get("default_sink_cycle_exclude") or []
         excludes_set = set(excludes)
+
+        setup_button = QPushButton(self.tr("Set up system-wide shortcut…"))
+        setup_button.clicked.connect(self.configure_global_shortcut.emit)
+        self.global_shortcut_status = QLabel(self.tr(
+            "Choose a shortcut in your desktop’s permission dialog. "
+            "If you already bound the command below, use only one binding."
+        ))
+        self.global_shortcut_status.setTextFormat(Qt.PlainText)
+        self.global_shortcut_status.setWordWrap(True)
 
         cmd_row = QHBoxLayout()
         cmd_lbl = QLabel("<code>steelvoicemix-cli sink cycle</code>")
@@ -310,7 +314,7 @@ class SettingsTab(QWidget):
 
         layout.addWidget(card(
             self.tr("Default-sink Cycle Shortcut"),
-            cmd_row, exclude_row, guide_row, guide,
+            setup_button, self.global_shortcut_status, cmd_row, exclude_row, guide_row, guide,
         ))
 
         # Notifications card -------------------------------------------

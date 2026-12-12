@@ -224,6 +224,21 @@ sudo dnf install python3-pyside6   # Fedora/KDE
 pip install PySide6                 # pip
 ```
 
+### Cycle audio outputs from another app
+
+Open **Settings** in SteelVoiceMix and choose the system shortcut option for
+cycling outputs. Pick a key combination in the desktop dialog and approve it.
+Keep SteelVoiceMix running (the tray is fine), switch to another app, and
+press the shortcut. Check the default output in your desktop sound menu.
+
+The cycle follows **Game → Chat → Media → HDMI**, skipping unavailable
+outputs and those checked under **Exclude**. For example, exclude Chat to
+keep it out of the rotation.
+
+This requires a desktop with the XDG GlobalShortcuts portal. If your desktop
+doesn't support it, use **Copy command** and assign the command in your
+desktop's keyboard settings instead. Use only one method per key combination.
+
 ## Uninstall
 
 ```bash

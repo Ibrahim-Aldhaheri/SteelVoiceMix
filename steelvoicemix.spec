@@ -29,6 +29,8 @@ Requires:       libnotify
 Requires:       hidapi
 
 Recommends:     python3-pyside6
+Recommends:     python3-gobject-base
+Recommends:     xdg-desktop-portal
 # Microphone-tab features depend on these LADSPA plugins. Required
 # (not just recommended) so the Microphone tab works out of the box
 # — combined size is ~6 MB, small enough that always-installing them

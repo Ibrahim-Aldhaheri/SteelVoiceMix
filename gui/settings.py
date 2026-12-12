@@ -145,13 +145,9 @@ DEFAULTS: dict[str, Any] = {
     #     _exit. Empty list means "no snapshot stored".
     "auto_game_eq_active_preset": "",
     "auto_game_eq_snapshot_bands": [],
-    # Default-sink cycle shortcut. When enabled, the configured
-    # key combo cycles the system default sink between the loaded
-    # SteelVoiceMix virtual sinks (Game / Chat / Media / HDMI).
-    # Off by default — adds a global-ish keybinding, which users
-    # should opt into. The combo is a Qt key-sequence string;
-    # default Ctrl+Shift+S works in most desktop environments
-    # without conflicting with common app shortcuts.
+    # Portal consent is independent of legacy in-app shortcut settings.
+    "global_cycle_shortcut_enabled": False,
+    # Retain the legacy keys when loading older settings files.
     "default_sink_cycle_enabled": False,
     "default_sink_cycle_combo": "Ctrl+Shift+S",
     # Sink names to skip when cycling (e.g. "SteelChat"). Stored

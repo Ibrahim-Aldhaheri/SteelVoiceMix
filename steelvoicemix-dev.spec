@@ -68,6 +68,8 @@ Requires:       libnotify
 Requires:       hidapi
 
 Recommends:     python3-pyside6
+Recommends:     python3-gobject-base
+Recommends:     xdg-desktop-portal
 # ladspa-swh-plugins is in main Fedora repos. librnnoise_ladspa.so
 # for AI/NR isn't in any RPM repo — Recommend so install doesn't
 # fail; GUI probe disables those toggles when missing.
