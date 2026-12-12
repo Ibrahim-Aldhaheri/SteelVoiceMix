@@ -1,5 +1,8 @@
 # SteelVoiceMix
 
+> [!WARNING]
+> **This independent project is not affiliated with SteelSeries. Use hardware controls at your own risk.**
+
 Use the **SteelSeries Arctis Nova Pro Wireless** base station’s ChatMix dial on Linux. Turn the dial to balance a game against voice chat without leaving the game. SteelVoiceMix uses PipeWire and runs as a user service. Fedora KDE is the primary supported desktop.
 
 [Install on Fedora](#install-on-fedora) · [Set up audio](#set-up-audio) · [Releases](https://github.com/Ibrahim-Aldhaheri/SteelVoiceMix/releases) · [Report a problem](https://github.com/Ibrahim-Aldhaheri/SteelVoiceMix/issues)
@@ -151,8 +154,6 @@ decoding, sink-routing patterns, and feature designs informed this codebase:
 - [**nova-chatmix-linux**](https://github.com/Dymstro/nova-chatmix-linux) by **Dymstro** — reverse-engineered the SteelSeries Arctis Nova Pro Wireless USB HID protocol. Without their work, none of the Linux-side ChatMix tooling for this device would exist.
 - [**Linux-Arctis-Manager**](https://github.com/elegos/Linux-Arctis-Manager) by **elegos** — the original open-source Linux ChatMix *manager* for the SteelSeries Arctis line. The HID command set, ChatMix dial decoding, and the `module-null-sink` + `module-loopback` virtual-sink pattern all originate from this project.
 - [**Arctis Sound Manager**](https://github.com/loteran/Arctis-Sound-Manager) by **loteran** — a comprehensive fork of Linux-Arctis-Manager that pioneered the multi-channel mixer (Game / Chat / Media / HDMI), parametric EQ, OLED weather widget, and the HeSuVi-based spatial audio pipeline. SteelVoiceMix's multi-channel and OLED enhancements were designed with reference to ASM.
-
-This independent project is not affiliated with SteelSeries. Use hardware controls at your own risk.
 
 ## License
 
