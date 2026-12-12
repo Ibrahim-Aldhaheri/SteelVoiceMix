@@ -47,6 +47,8 @@ class Portal:
         self.response = 0
         self.ids = [ACTION]
         self.objects = []
+        self.registered = []
+        self.require_id = False
         self.export(ROOT, interface(IFACE, [
             ('CreateSession', ['a{sv}'], ['o']),
             ('ListShortcuts', ['o', 'a{sv}'], ['o']),
@@ -60,6 +62,12 @@ class Portal:
     def call(self, conn, sender, path, iface, method, params, invocation):
         args = params.unpack()
         self.calls.append((method, args))
+        if method == 'Register':
+            self.registered.append((sender, args))
+            return invocation.return_value(None)
+        if self.require_id and (sender, ('steelvoicemix', {})) not in self.registered:
+            return invocation.return_dbus_error('org.freedesktop.portal.Error.NotAllowed',
+                                                'An app id is required')
         if method == 'Close':
             self.closed.append(path)
             return invocation.return_value(None)
@@ -112,6 +120,25 @@ def wire(qapp):
             for conn in connections:
                 conn.close_sync(None)
             daemon.terminate()
+
+
+@pytest.mark.parametrize('interactive', [True, False])
+def test_service_launch_requires_desktop_identity(wire, interactive):
+    # A service launch lacks the desktop app scope used for automatic detection.
+    p, obj, bound = wire
+    p.require_id = True
+    p.export(ROOT, interface('org.freedesktop.host.portal.Registry', [
+        ('Register', ['s', 'a{sv}'], []),
+    ]))
+    messages = []
+    obj.status.connect(messages.append)
+    (obj.configure if interactive else obj.restore)()
+    wait(lambda: messages)
+    assert bound == [True], messages
+    obj.close()
+    obj.configure()
+    wait(lambda: len(bound) == 2)
+    assert bound == [True, True] and len(p.registered) == 1
 
 
 def test_explicit_setup_binds_requested_action(wire):
@@ -235,8 +262,23 @@ def test_explicit_permission_denial_vs_transport_failure(wire, error, expected):
     assert bound == expected
 
 
+def test_close_during_registration_never_opens_picker(wire):
+    p, obj, bound = wire
+    p.export(ROOT, interface('org.freedesktop.host.portal.Registry', [
+        ('Register', ['s', 'a{sv}'], []),
+    ]))
+    obj.configure()
+    obj.close()
+    wait(lambda: p.registered)
+    obj.restore()
+    wait(lambda: bound)
+    assert [m for m, _ in p.calls if m != 'Register'] == ['CreateSession', 'ListShortcuts']
+
+
 def test_close_immediately_after_create_releases_new_session(wire):
     p, obj, bound = wire
+    # Start at the session boundary, after the registry handshake.
+    obj._registration_done = True
     obj.configure()
     obj.close()
     wait(lambda: p.session and p.session in p.closed)
