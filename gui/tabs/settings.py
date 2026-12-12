@@ -7,7 +7,7 @@ import subprocess
 import urllib.parse
 import webbrowser
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -48,12 +48,21 @@ from ..settings import (
     save_profile,
 )
 from ..theme import THEME_MODES, apply_theme, normalize_mode
-from ..widgets import POSITION_DISPLAY, card, labelled_toggle
+from ..widgets import (
+    POSITION_DISPLAY,
+    card,
+    collapsible_help,
+    disclosure,
+    labelled_toggle,
+    reflow_into_columns,
+)
 
 log = logging.getLogger(__name__)
 
 
 class SettingsTab(QWidget):
+    configure_global_shortcut = Signal()
+
     def __init__(
         self,
         settings: dict,
@@ -96,6 +105,7 @@ class SettingsTab(QWidget):
         pos_lbl = QLabel(self.tr("Position"))
         pos_lbl.setFixedWidth(80)
         self.position_combo = QComboBox()
+        pos_lbl.setBuddy(self.position_combo)
         # Canonical key in itemData (English, used as the persisted
         # value), translated label in itemText (what the user sees).
         # Splitting them this way keeps lookups stable across language
@@ -116,6 +126,7 @@ class SettingsTab(QWidget):
         ori_lbl = QLabel(self.tr("Style"))
         ori_lbl.setFixedWidth(80)
         self.orient_combo = QComboBox()
+        ori_lbl.setBuddy(self.orient_combo)
         for key, display in (("horizontal", "Horizontal"), ("vertical", "Vertical")):
             self.orient_combo.addItem(self.tr(display), key)
         current_ori = normalize_orientation(
@@ -139,6 +150,7 @@ class SettingsTab(QWidget):
         theme_lbl = QLabel(self.tr("Theme"))
         theme_lbl.setFixedWidth(80)
         self.theme_combo = QComboBox()
+        theme_lbl.setBuddy(self.theme_combo)
         for key, display in (
             ("auto", "Auto (system)"),
             ("light", "Light"),
@@ -161,7 +173,7 @@ class SettingsTab(QWidget):
         )
         theme_help.setWordWrap(True)
         theme_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
 
         # Language selector -------------------------------------------
@@ -186,6 +198,7 @@ class SettingsTab(QWidget):
             ),
         )
         self.lang_combo = QComboBox()
+        lang_lbl.setBuddy(self.lang_combo)
         self.lang_combo.addItem(self.tr("System default"), "system")
         for code, label in SUPPORTED_LANGUAGES:
             self.lang_combo.addItem(label, code)
@@ -207,7 +220,7 @@ class SettingsTab(QWidget):
         )
         lang_help.setWordWrap(True)
         lang_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
 
         layout.addWidget(card(
@@ -238,17 +251,19 @@ class SettingsTab(QWidget):
         layout.addWidget(card(self.tr("Startup"), autostart_row, start_min_row))
 
         # Shortcut card -----------------------------------------------
-        # The default-sink cycle is exposed as a CLI binary
-        # (`steelvoicemix-cli sink cycle`) the user can bind in their
-        # desktop environment's keyboard settings. Earlier versions
-        # tried registering a Qt-internal shortcut here, but Qt
-        # shortcuts only fire while the app has focus — useless when
-        # the user is in a fullscreen game. Replaced with a guide
-        # pointing at the OS-level binding, plus a copy-to-clipboard
-        # button for the command.
+        # Keep the manual command as a fallback for desktops without portal support.
         from PySide6.QtWidgets import QCheckBox
         excludes = self._settings.get("default_sink_cycle_exclude") or []
         excludes_set = set(excludes)
+
+        setup_button = QPushButton(self.tr("Set up system-wide shortcut…"))
+        setup_button.clicked.connect(self.configure_global_shortcut.emit)
+        self.global_shortcut_status = QLabel(self.tr(
+            "Choose a shortcut in your desktop’s permission dialog. "
+            "If you already bound the command below, use only one binding."
+        ))
+        self.global_shortcut_status.setTextFormat(Qt.PlainText)
+        self.global_shortcut_status.setWordWrap(True)
 
         cmd_row = QHBoxLayout()
         cmd_lbl = QLabel("<code>steelvoicemix-cli sink cycle</code>")
@@ -257,7 +272,7 @@ class SettingsTab(QWidget):
             "font-family: monospace; padding: 4px 8px; "
             "background: palette(base); border-radius: 4px;"
         )
-        copy_cmd_btn = QPushButton(self.tr("📋  Copy command"))
+        copy_cmd_btn = QPushButton(self.tr("Copy command"))
         copy_cmd_btn.setMaximumWidth(160)
         copy_cmd_btn.clicked.connect(self._copy_sink_cycle_cmd)
         cmd_row.addWidget(cmd_lbl, 1)
@@ -279,7 +294,7 @@ class SettingsTab(QWidget):
             self._cycle_exclude_checkboxes[sink] = cb
         exclude_row.addStretch(1)
 
-        guide = QLabel(
+        guide_row, guide = collapsible_help(
             self.tr(
                 "<b>How to bind a system-wide shortcut</b><br>"
                 "<b>KDE Plasma:</b> System Settings → Shortcuts → "
@@ -292,17 +307,14 @@ class SettingsTab(QWidget):
                 "<b>Other DEs:</b> the equivalent menu — bind any "
                 "key combo to run that command. Fires while any "
                 "app (game, browser) has focus, unlike Qt shortcuts."
-            )
+            ),
+            label=self.tr("Desktop shortcut steps"),
         )
-        guide.setWordWrap(True)
         guide.setTextFormat(Qt.RichText)
-        guide.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
-        )
 
         layout.addWidget(card(
             self.tr("Default-sink Cycle Shortcut"),
-            cmd_row, exclude_row, guide,
+            setup_button, self.global_shortcut_status, cmd_row, exclude_row, guide_row, guide,
         ))
 
         # Notifications card -------------------------------------------
@@ -328,7 +340,7 @@ class SettingsTab(QWidget):
         self.minimize_toggle.toggled.connect(self._toggle_minimize_hint)
 
         daemon_notif_row, self.daemon_notif_toggle = labelled_toggle(
-            self.tr("Show 🎧 connect / disconnect notifications"),
+            self.tr("Show connect / disconnect notifications"),
             tooltip=self.tr(
                 "Desktop notifications emitted by the daemon when the "
                 "base station connects or drops. Distinct from the "
@@ -389,7 +401,7 @@ class SettingsTab(QWidget):
             )
         )
         profile_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
         profile_help.setWordWrap(True)
 
@@ -420,12 +432,12 @@ class SettingsTab(QWidget):
         alpha_title_row.addStretch(1)
 
         alpha_btns = QHBoxLayout()
-        self.alpha_enable_btn = QPushButton(self.tr("📋 Switch to alpha"))
+        self.alpha_enable_btn = QPushButton(self.tr("Switch to alpha"))
         self.alpha_enable_btn.setToolTip(
             self.tr("Copy the dnf commands that swap to the alpha COPR repo.")
         )
         self.alpha_enable_btn.clicked.connect(self._copy_alpha_enable)
-        self.alpha_disable_btn = QPushButton(self.tr("📋 Back to stable"))
+        self.alpha_disable_btn = QPushButton(self.tr("Back to stable"))
         self.alpha_disable_btn.setToolTip(
             self.tr("Copy the dnf commands that switch back to the stable repo.")
         )
@@ -447,16 +459,16 @@ class SettingsTab(QWidget):
         )
         alpha_help.setWordWrap(True)
         alpha_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
 
         # Title is bolted in via the row above so we pass title=None to
         # card() and add our custom title row as the first child.
-        layout.addWidget(card(None, alpha_title_row, alpha_btns, alpha_help))
+        alpha_card = card(None, alpha_title_row, alpha_btns, alpha_help)
 
         # Help / Report issue card -----------------------------------
         help_row = QHBoxLayout()
-        self.report_btn = QPushButton(self.tr("📋  Copy diagnostic + open new issue"))
+        self.report_btn = QPushButton(self.tr("Copy diagnostic + open new issue"))
         self.report_btn.setToolTip(
             self.tr(
                 "Captures the daemon's recent journal output, the GUI "
@@ -477,9 +489,9 @@ class SettingsTab(QWidget):
         )
         help_text.setWordWrap(True)
         help_text.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
-        layout.addWidget(card(self.tr("Report Issue"), help_row, help_text))
+        report_card = card(self.tr("Report Issue"), help_row, help_text)
 
         # Reset card --------------------------------------------------
         reset_row = QHBoxLayout()
@@ -506,12 +518,26 @@ class SettingsTab(QWidget):
         )
         reset_help.setWordWrap(True)
         reset_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
 
-        layout.addWidget(card(self.tr("Reset"), reset_row, reset_help))
+        reset_card = card(self.tr("Reset"), reset_row, reset_help)
+        self.maintenance_disclosure = disclosure(
+            self.tr("Advanced & maintenance"),
+            alpha_card,
+            report_card,
+            reset_card,
+            description=self.tr(
+                "Release-channel tools, diagnostics, and reset actions."
+            ),
+        )
+        layout.addWidget(self.maintenance_disclosure)
 
-        layout.addStretch(1)
+        # Settings is a set of independent groups with no reading order,
+        # so it reflows into two columns. Single-column meant scrolling
+        # past six cards to reach Reset on a window wide enough to show
+        # them all side by side.
+        reflow_into_columns(layout, columns=2)
 
     # --------------------------------------------------------------- handlers
 

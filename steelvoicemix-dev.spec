@@ -37,7 +37,7 @@
 # stable release.
 
 Name:           steelvoicemix
-Version:        0.4.3~beta1
+Version:        0.4.3~beta9
 Release:        1%{?dist}
 Summary:        ChatMix for SteelSeries Arctis Nova Pro Wireless on Linux (beta / dev channel)
 
@@ -45,7 +45,7 @@ License:        GPL-3.0-only
 URL:            https://github.com/Ibrahim-Aldhaheri/SteelVoiceMix
 Source0:        {{{ git_dir_pack }}}
 
-BuildRequires:  rust >= 1.70
+BuildRequires:  rust >= 1.74
 BuildRequires:  cargo
 BuildRequires:  hidapi-devel
 BuildRequires:  libusb1-devel
@@ -68,6 +68,8 @@ Requires:       libnotify
 Requires:       hidapi
 
 Recommends:     python3-pyside6
+Recommends:     python3-gobject-base
+Recommends:     xdg-desktop-portal
 # ladspa-swh-plugins is in main Fedora repos. librnnoise_ladspa.so
 # for AI/NR isn't in any RPM repo — Recommend so install doesn't
 # fail; GUI probe disables those toggles when missing.

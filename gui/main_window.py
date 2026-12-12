@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 from .about import make_about_dialog
 from .daemon_client import DaemonClient, DaemonSignals
 from .hrir_default import bundled_default_path, has_default
+from . import sink_cycle
 from .overlay import DialOverlay
 from .settings import (
     DISPLAY_NAME,
@@ -54,7 +55,7 @@ from .tabs.settings import SettingsTab
 from .tabs.sinks import SinksTab
 from .tabs.surround import SurroundTab
 from .update_checker import UpdateChecker
-from .widgets import GLOBAL_QSS, app_icon
+from .widgets import GLOBAL_QSS, THEME_ICON_ROLE, app_icon, themed_icon
 
 log = logging.getLogger(__name__)
 
@@ -106,6 +107,14 @@ class MixerGUI(QMainWindow):
         )
 
         self._build_ui()
+        from .global_shortcut import GlobalCycleShortcut
+        self.global_shortcut = GlobalCycleShortcut(self)
+        self.settings_tab.configure_global_shortcut.connect(self.global_shortcut.configure)
+        self.global_shortcut.status.connect(self.settings_tab.global_shortcut_status.setText)
+        self.global_shortcut.activated.connect(self._cycle_output)
+        self.global_shortcut.bound.connect(self._global_shortcut_bound)
+        if self.settings.get("global_cycle_shortcut_enabled"):
+            self.global_shortcut.restore()
         self._wire_daemon_signals()
         if self.has_tray:
             self._build_tray()
@@ -123,6 +132,16 @@ class MixerGUI(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._cleanup_on_quit)
+
+    def _cycle_output(self) -> None:
+        sink_cycle.cycle_default_sink(self.settings.get("default_sink_cycle_exclude"))
+
+    def _global_shortcut_bound(self, bound: bool) -> None:
+        if bound and (not self.settings.get("global_cycle_shortcut_enabled")
+                      or self.settings.get("default_sink_cycle_enabled")):
+            self.settings["default_sink_cycle_enabled"] = False
+            self.settings["global_cycle_shortcut_enabled"] = True
+            save_settings(self.settings)
 
     # ---------------------------------------------------------------- layout
 
@@ -143,7 +162,7 @@ class MixerGUI(QMainWindow):
         title.setStyleSheet("font-size: 14px; font-weight: bold;")
         header.addWidget(title)
         header.addStretch(1)
-        self.status_label = QLabel(self.tr("🔍  Connecting…"))
+        self.status_label = QLabel(self.tr("Service connecting…"))
         self.status_label.setObjectName("status-pill")
         self.status_label.setProperty("state", "")
         self.status_label.setAlignment(Qt.AlignCenter)
@@ -157,8 +176,8 @@ class MixerGUI(QMainWindow):
         # can both drive the same "Hear yourself" toggle in sync.
         self.voice_test = VoiceTestService(self)
         self.home_tab = HomeTab(self.daemon_client)
-        self.sinks_tab = SinksTab(self.daemon_client)
-        self.surround_tab = SurroundTab(self.daemon_client)
+        self.sinks_tab = SinksTab(self.daemon_client, settings=self.settings)
+        self.surround_tab = SurroundTab(self.daemon_client, self.settings)
         self.deck_tab = DeckTab(self.daemon_client)
         self.mic_tab = MicrophoneTab(
             self.daemon_client, self.settings, self.voice_test,
@@ -175,16 +194,7 @@ class MixerGUI(QMainWindow):
         self.game_eq_manager = GameProfileManager(
             self.daemon_client, self.settings, self.eq_tab._bands_by_channel
         )
-        self.eq_tab._game_eq_manager = self.game_eq_manager
-        self.eq_tab._game_eq_manager.detected_changed.connect(
-            self.eq_tab._on_detected_changed
-        )
-        self.eq_tab._game_eq_manager.applied_changed.connect(
-            self.eq_tab._on_auto_applied
-        )
-        self.eq_tab._game_eq_manager.bands_to_load.connect(
-            self.eq_tab._on_auto_bands_load
-        )
+        self.eq_tab.attach_game_eq_manager(self.game_eq_manager)
         self.settings_tab = SettingsTab(
             self.settings, self.overlay, self.sinks_tab, self.daemon_client,
             eq_tab=self.eq_tab, mic_tab=self.mic_tab,
@@ -201,16 +211,34 @@ class MixerGUI(QMainWindow):
         self.nav.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.stack = QStackedWidget()
 
-        for label, widget in (
-            (self.tr("🏠   Home"), self.home_tab),
-            (self.tr("🔊   Sinks"), self.sinks_tab),
-            (self.tr("🎛   Equalizer"), self.eq_tab),
-            (self.tr("🎬   Surround"), self.surround_tab),
-            (self.tr("🎙   Microphone"), self.mic_tab),
-            (self.tr("🖥   Deck"), self.deck_tab),
-            (self.tr("⚙   Settings"), self.settings_tab),
-        ):
+        # Icons come from the desktop icon theme (Breeze on KDE, our
+        # target) rather than emoji glyphs. Emoji depended on an emoji
+        # font being present, never matched the surrounding icon set,
+        # and degraded to tofu boxes where the font was missing.
+        # Several candidates per entry because icon naming differs
+        # between themes; themed_icon() falls back to a drawn dot.
+        # Page keys let the Home dashboard's quick-actions jump here by
+        # name (see navigate signal below) without hard-coding indices.
+        self._page_index: dict[str, int] = {}
+        for row, (key, label, icon_names, widget) in enumerate((
+            ("home", self.tr("Home"), ("go-home", "user-home"), self.home_tab),
+            ("sinks", self.tr("Sinks"),
+             ("audio-volume-high", "audio-speakers"), self.sinks_tab),
+            ("equalizer", self.tr("Equalizer"),
+             ("media-equalizer", "view-media-equalizer"), self.eq_tab),
+            ("surround", self.tr("Surround"),
+             ("audio-speakers", "speaker"), self.surround_tab),
+            ("microphone", self.tr("Microphone"),
+             ("audio-input-microphone", "microphone"), self.mic_tab),
+            ("deck", self.tr("Deck"),
+             ("audio-card", "computer"), self.deck_tab),
+            ("settings", self.tr("Settings"),
+             ("configure", "preferences-system"), self.settings_tab),
+        )):
+            self._page_index[key] = row
             item = QListWidgetItem(label)
+            item.setIcon(themed_icon(*icon_names))
+            item.setData(THEME_ICON_ROLE, list(icon_names))
             self.nav.addItem(item)
             # Each tab page goes into a scroll area — Qt's QStackedWidget
             # gives every page the same fixed slot, and tabs vary widely
@@ -221,10 +249,17 @@ class MixerGUI(QMainWindow):
             scroller.setWidget(widget)
             scroller.setWidgetResizable(True)
             scroller.setFrameShape(QScrollArea.NoFrame)
-            scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            # As-needed, not AlwaysOff: at the minimum window width some
+            # pages (Sinks, Deck) are wider than the viewport, and
+            # AlwaysOff silently clipped controls off the right edge. A
+            # scrollbar that appears only when required is far better
+            # than invisible, unreachable controls.
+            scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
             self.stack.addWidget(scroller)
         self.nav.setCurrentRow(0)
         self.nav.currentRowChanged.connect(self.stack.setCurrentIndex)
+        # Home's quick-action shortcuts jump to a page by key.
+        self.home_tab.navigate.connect(self._go_to_page)
 
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
@@ -374,17 +409,40 @@ class MixerGUI(QMainWindow):
             self.deck_tab.on_pm_shutdown_changed
         )
         self.signals.device_variant_changed.connect(
+            self.surround_tab.on_device_variant_changed
+        )
+        self.signals.device_variant_changed.connect(
             self.deck_tab.on_device_variant_changed
         )
 
     # ----------------------------------------------------- header + chatmix
 
+    def _go_to_page(self, key: str) -> None:
+        row = self._page_index.get(key)
+        if row is not None:
+            self.nav.setCurrentRow(row)
+
     def _on_connected(self) -> None:
-        self._set_status_pill(self.tr("●  Connected"), "ok")
+        # Header pill is deliberately about the background *service*
+        # link; Home's hero is about the *headset*. Same word for two
+        # things read as a contradiction, so the pill is scoped in its
+        # tooltip and Home never reuses the "connected" phrasing.
+        self._set_status_pill(self.tr("●  Service ready"), "ok")
+        self.status_label.setToolTip(
+            self.tr("Background service (steelvoicemix) is running")
+        )
+        self.home_tab.on_service_connected(True)
+        # Replay the saved surround level profile so the running chain
+        # matches the stage editor instead of starting flat.
+        self.surround_tab.on_service_connected()
         self._apply_redirect_on_connect()
 
     def _on_disconnected(self) -> None:
-        self._set_status_pill(self.tr("●  Reconnecting…"), "bad")
+        self._set_status_pill(self.tr("●  Service reconnecting…"), "bad")
+        self.status_label.setToolTip(
+            self.tr("Trying to reach the background service (steelvoicemix)")
+        )
+        self.home_tab.on_service_connected(False)
         self.home_tab.on_disconnected()
         self._apply_redirect_on_disconnect()
 
@@ -503,7 +561,7 @@ class MixerGUI(QMainWindow):
 
     def _on_battery_for_tray(self, level: int, status: str) -> None:
         if self.has_tray:
-            self.tray.setToolTip(f"{DISPLAY_NAME} — 🔋 {level}% ({status})")
+            self.tray.setToolTip(f"{DISPLAY_NAME} — {level}% ({status})")
 
     def _on_chatmix(self, game_vol: int, chat_vol: int) -> None:
         self.home_tab.on_chatmix(game_vol, chat_vol)
@@ -587,6 +645,10 @@ class MixerGUI(QMainWindow):
         if getattr(self, "_cleanup_done", False):
             return
         self._cleanup_done = True
+        try:
+            self.global_shortcut.close()
+        except Exception:
+            log.exception("Could not close the global shortcut session")
         # Stop the voice-test loopback if it was left on so a
         # restart of the app doesn't leave an orphaned subprocess.
         try:

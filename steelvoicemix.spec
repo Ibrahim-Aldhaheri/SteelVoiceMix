@@ -1,5 +1,5 @@
 Name:           steelvoicemix
-Version:        0.4.2
+Version:        0.4.3
 Release:        1%{?dist}
 Summary:        ChatMix for SteelSeries Arctis Nova Pro Wireless on Linux
 
@@ -7,7 +7,7 @@ License:        GPL-3.0-only
 URL:            https://github.com/Ibrahim-Aldhaheri/SteelVoiceMix
 Source0:        {{{ git_dir_pack }}}
 
-BuildRequires:  rust >= 1.70
+BuildRequires:  rust >= 1.74
 BuildRequires:  cargo
 BuildRequires:  hidapi-devel
 BuildRequires:  libusb1-devel
@@ -29,6 +29,8 @@ Requires:       libnotify
 Requires:       hidapi
 
 Recommends:     python3-pyside6
+Recommends:     python3-gobject-base
+Recommends:     xdg-desktop-portal
 # Microphone-tab features depend on these LADSPA plugins. Required
 # (not just recommended) so the Microphone tab works out of the box
 # — combined size is ~6 MB, small enough that always-installing them
@@ -161,6 +163,12 @@ udevadm control --reload-rules 2>/dev/null || :
 %{_datadir}/icons/hicolor/scalable/apps/steelvoicemix.svg
 
 %changelog
+* Sun Dec 13 2026 Ibrahim Aldhaheri <ibrahim@abokhalil.dev> - 0.4.3-1
+- Set up a system-wide shortcut to cycle audio outputs from Settings, including when the GUI starts as a user service.
+- Choose a surround profile, adjust individual speaker levels and test the selected channel.
+- Use Auto Game EQ with improved detection for games running through Proton.
+- Check headset and service status separately on Home and access the redesigned audio controls.
+- Improve audio routing recovery and surround test tone placement.
 * Sat Jul 25 2026 Ibrahim Aldhaheri <ibrahim@abokhalil.dev> - 0.4.2-1
 - New: Sonar-style EQ graph view — click to place band dots, drag to
   shape the curve, with an inspector for precise per-band values.

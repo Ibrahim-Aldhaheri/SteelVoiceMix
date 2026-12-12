@@ -1,26 +1,27 @@
-"""Surround tab — virtual 7.1 over headphones via HRIR convolution.
+"""Surround tab — plain-language on/off, sound profile, and an
+interactive stage editor for per-channel levels.
 
-The tab is opt-in by design: the daemon refuses to enable surround
-without an HRIR file, and we don't bundle one (license tangle). UX
-flow:
-
-  1. User downloads an HRIR (HeSuVi presets, Impulcifer-personal HRTFs,
-     SADIE / CIPIC research files, etc.) into a known location.
-  2. User clicks Browse, picks the WAV.
-  3. User toggles Enable. Audio apps now see a SteelSurround 7.1 sink;
-     PipeWire's filter-chain convolves each surround channel into
-     binaural stereo on the headset.
+Honesty (see STATUS.md): the stage shows every channel at its FIXED
+direction (set by the HRIR sound profile). Dragging a speaker changes
+its LEVEL only, never its direction; azimuth/elevation aren't ours to
+change with a static convolver. Per-channel level maps to a real gain
+node in the surround chain, committed on release (one respawn per
+adjustment, like the EQ tab).
 """
 
 from __future__ import annotations
 
+import logging
+
 import os
 
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QDoubleSpinBox,
     QFileDialog,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
@@ -28,127 +29,258 @@ from PySide6.QtWidgets import (
 )
 
 from ..hrir_default import bundled_default_path, has_default
-from ..widgets import card, labelled_toggle
+from ..surround_model import (
+    GAIN_MAX_DB,
+    GAIN_MIN_DB,
+    PRESET_LABELS,
+    apply_preset,
+    clamp_db,
+    default_channels,
+    deserialize,
+    serialize,
+)
+from ..surround_stage import SurroundStage
+from ..widgets import (
+    ACCENT,
+    NoWheelComboBox,
+    card,
+    help_text,
+    labelled_toggle,
+    section_title,
+    themed_icon,
+)
+
+# Settings key holding per-device level profiles:
+# { "<device-variant>": { "<channel>": {gain_db, muted} } }
+log = logging.getLogger(__name__)
+
+_PROFILES_KEY = "surround_channel_profiles"
 
 
 class SurroundTab(QWidget):
-    def __init__(self, daemon_client, parent=None):
+    def __init__(self, daemon_client, settings: dict | None = None, parent=None):
         super().__init__(parent)
         self._daemon = daemon_client
+        self._settings = settings if settings is not None else {}
         self._enabled: bool = False
         self._hrir_path: str = ""
+        self._device_variant: str = "wireless"
+        self._undo_stack: list[dict] = []
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
         layout.setContentsMargins(16, 16, 16, 16)
 
-        # Intro card ----------------------------------------------------
-        intro = QLabel(
-            self.tr(
-                "Apps see a SteelSurround 7.1 sink; PipeWire convolves "
-                "each surround channel with your HRIR file and feeds the "
-                "result to the headset as binaural stereo. Useful for "
-                "5.1 / 7.1 games and movies; stereo content is unaffected."
-            )
-        )
-        intro.setWordWrap(True)
-        intro.setStyleSheet("font-size: 11px;")
-        layout.addWidget(card(self.tr("Virtual Surround (7.1)"), intro))
-
-        # HRIR file card -----------------------------------------------
-        path_row = QHBoxLayout()
-        self.path_edit = QLineEdit()
-        self.path_edit.setReadOnly(True)
-        self.path_edit.setPlaceholderText(self.tr("(no HRIR file selected)"))
-        self.path_edit.setMinimumWidth(220)
-        path_row.addWidget(self.path_edit, 1)
-        self.default_btn = QPushButton(self.tr("Use Default"))
-        self.default_btn.setToolTip(
-            self.tr(
-                "Fetch a generic HeSuVi-format HRIR from upstream "
-                "(EAC_Default.wav, ~165 KB) and use it. You can replace it "
-                "with your own file via Browse at any time."
-            )
-        )
-        self.default_btn.clicked.connect(self._on_use_default)
-        path_row.addWidget(self.default_btn)
-        self.browse_btn = QPushButton(self.tr("Browse…"))
-        self.browse_btn.clicked.connect(self._on_browse)
-        path_row.addWidget(self.browse_btn)
-        self.clear_btn = QPushButton(self.tr("Clear"))
-        self.clear_btn.clicked.connect(self._on_clear)
-        self.clear_btn.setEnabled(False)
-        path_row.addWidget(self.clear_btn)
-
-        hrir_help = QLabel(
-            self.tr(
-                "HeSuVi-format 14-channel WAV expected. The Use Default "
-                "button fetches a generic reference HRIR from upstream "
-                "(works fine for casual use); for tuned positioning try "
-                "the HeSuVi GitHub release (Atmos / DTS Headphone / "
-                "GoodHurt presets) or generate a personalised HRTF with "
-                "Impulcifer."
-            )
-        )
-        hrir_help.setWordWrap(True)
-        hrir_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
-        )
-        layout.addWidget(card(self.tr("HRIR File"), path_row, hrir_help))
-
-        # Enable card --------------------------------------------------
-        toggle_row, self.enable_toggle = labelled_toggle(
-            self.tr("Enable virtual surround"),
-            tooltip=self.tr("Loads the SteelSurround 7.1 sink + HRIR convolver chain."),
-        )
+        toggle_row, self.enable_toggle = labelled_toggle(self.tr("Virtual surround"))
         self.enable_toggle.setEnabled(False)
         self.enable_toggle.toggled.connect(self._on_toggled)
+        self.status_label = help_text("")
 
-        self.status_label = QLabel(
-            self.tr("Pick an HRIR file to enable surround.")
-        )
-        self.status_label.setWordWrap(True)
-        self.status_label.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
-        )
+        profile_row = QHBoxLayout()
+        profile_row.addWidget(QLabel(self.tr("Sound profile")))
+        self.profile_name = QLabel()
+        self.profile_name.setTextFormat(Qt.PlainText)
+        self.profile_name.setWordWrap(True)
+        profile_row.addWidget(self.profile_name, 1)
+        actions = QHBoxLayout()
+        self.default_btn = QPushButton(self.tr("Use built-in profile"))
+        self.default_btn.clicked.connect(self._on_use_default)
+        self.browse_btn = QPushButton(self.tr("Choose file…"))
+        self.browse_btn.clicked.connect(self._on_browse)
+        self.clear_btn = QPushButton(self.tr("Remove"))
+        self.clear_btn.clicked.connect(self._on_clear)
+        for btn in (self.default_btn, self.browse_btn, self.clear_btn):
+            actions.addWidget(btn)
+        actions.addStretch()
+        layout.addWidget(card(None, toggle_row, self.status_label, profile_row, actions))
 
-        layout.addWidget(card(self.tr("Enable"), toggle_row, self.status_label))
+        # --- Stage editor ---
+        self._stage_card = self._build_stage_card()
+        layout.addWidget(self._stage_card)
+        self._stage_card.setVisible(False)
 
         layout.addStretch(1)
 
-    # ---------------------------------------------------- daemon-event hooks
+        self.on_hrir_changed("")
+        self._load_profile_for_device()
+
+    # ----------------------------------------------------------- stage UI
+
+    def _build_stage_card(self) -> QWidget:
+        self.stage = SurroundStage()
+        self.stage.gain_changing.connect(self._on_gain_changing)
+        self.stage.gain_committed.connect(self._on_gain_committed)
+        self.stage.selection_changed.connect(self._on_selection_changed)
+        # Undo must snapshot BEFORE the drag/keys mutate the level, so
+        # the stage tells us when an adjustment begins.
+        self.stage.drag_started.connect(lambda _key: self._push_undo())
+        # Keyboard M / S / T forward to the same handlers as the buttons.
+        self.stage.mute_requested.connect(
+            lambda _k: self.mute_btn.toggle()
+        )
+        self.stage.solo_requested.connect(
+            lambda _k: self.solo_btn.toggle()
+        )
+        # Use the key the stage sends rather than re-reading the
+        # selection: they agree today, but a stage that ever fires this
+        # for a speaker other than the selected one should test THAT
+        # speaker, not silently test a different one.
+        self.stage.test_requested.connect(self._on_test)
+
+        # Right-side control panel for the selected speaker.
+        panel = QVBoxLayout()
+        panel.setSpacing(8)
+        panel.addWidget(section_title(self.tr("Selected speaker")))
+        self.speaker_combo = NoWheelComboBox()
+        self.speaker_combo.setAccessibleName(self.tr("Selected speaker"))
+        for key, channel in self.stage.channels().items():
+            self.speaker_combo.addItem(self.tr(channel.label), key)
+        self.speaker_combo.currentIndexChanged.connect(
+            lambda index: self.stage.set_selected(self.speaker_combo.itemData(index))
+        )
+        panel.addWidget(self.speaker_combo)
+
+        level_row = QHBoxLayout()
+        level_row.addWidget(QLabel(self.tr("Level")))
+        self.level_spin = QDoubleSpinBox()
+        self.level_spin.setRange(GAIN_MIN_DB, GAIN_MAX_DB)
+        self.level_spin.setSingleStep(0.5)
+        self.level_spin.setSuffix(self.tr(" dB"))
+        self.level_spin.setDecimals(1)
+        self.level_spin.valueChanged.connect(self._on_spin_changed)
+        level_row.addWidget(self.level_spin, 1)
+        panel.addLayout(level_row)
+
+        btn_row = QHBoxLayout()
+        self.mute_btn = QPushButton(self.tr("Mute"))
+        self.mute_btn.setCheckable(True)
+        self.mute_btn.toggled.connect(self._on_mute_toggled)
+        self.solo_btn = QPushButton(self.tr("Solo"))
+        self.solo_btn.setCheckable(True)
+        self.solo_btn.toggled.connect(self._on_solo_toggled)
+        self.test_btn = QPushButton(self.tr("Test speaker"))
+        self.test_btn.setIcon(themed_icon("media-playback-start"))
+        self.test_btn.setProperty("themeIconNames", ["media-playback-start"])
+        self.test_btn.clicked.connect(self._on_test)
+        btn_row.addWidget(self.mute_btn)
+        btn_row.addWidget(self.solo_btn)
+        btn_row.addWidget(self.test_btn)
+        panel.addLayout(btn_row)
+
+        self.solo_btn.setToolTip(self.tr("Hear only this speaker"))
+        self.solo_status = help_text("")
+        self.solo_status.setStyleSheet(
+            f"color: {ACCENT}; font-size: 11px; font-weight: bold;"
+        )
+        self.solo_status.setVisible(False)
+        panel.addWidget(self.solo_status)
+
+        # Shown only when the non-directional LFE (bass) channel is
+        # selected, since it can't be dragged like the others.
+        self.lfe_hint = help_text(
+            self.tr("Bass has no direction — set its level with the box above.")
+        )
+        self.lfe_hint.setVisible(False)
+        panel.addWidget(self.lfe_hint)
+
+        panel.addWidget(help_text(
+            self.tr(
+                "Drag a speaker toward you to make it louder, away to make "
+                "it quieter. Direction is set by the sound profile and "
+                "can't be moved here."
+            )
+        ))
+        panel.addStretch(1)
+
+        # Presets + reset/undo.
+        tools = QHBoxLayout()
+        tools.addWidget(QLabel(self.tr("Preset")))
+        self.preset_combo = NoWheelComboBox()
+        # Labels live in a Qt-free model; translate at display time so
+        # the model stays importable without Qt and the strings still
+        # localise (Arabic).
+        for key, label in PRESET_LABELS.items():
+            self.preset_combo.addItem(self.tr(label), key)
+        tools.addWidget(self.preset_combo, 1)
+        self.apply_preset_btn = QPushButton(self.tr("Apply"))
+        self.apply_preset_btn.clicked.connect(self._on_apply_preset)
+        tools.addWidget(self.apply_preset_btn)
+        self.undo_btn = QPushButton(self.tr("Undo"))
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self._on_undo)
+        tools.addWidget(self.undo_btn)
+        self.reset_btn = QPushButton(self.tr("Reset levels"))
+        self.reset_btn.clicked.connect(self._on_reset_levels)
+        tools.addWidget(self.reset_btn)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.addWidget(self.stage, 0, 0)
+        panel_w = QWidget(); panel_w.setLayout(panel)
+        panel_w.setMinimumWidth(210)
+        grid.addWidget(panel_w, 0, 1)
+        grid.setColumnStretch(0, 3)
+        grid.setColumnStretch(1, 2)
+        grid_w = QWidget(); grid_w.setLayout(grid)
+
+        c = card(self.tr("Speaker levels"), tools, grid_w)
+        self._sync_panel()
+        return c
+
+    # ----------------------------------------------------- daemon hooks
 
     def on_enabled_changed(self, enabled: bool) -> None:
         self._enabled = enabled
-        was_blocked = self.enable_toggle.blockSignals(True)
+        was = self.enable_toggle.blockSignals(True)
         self.enable_toggle.setChecked(enabled)
-        self.enable_toggle.blockSignals(was_blocked)
+        self.enable_toggle.blockSignals(was)
+        self._sync_panel()
         self._refresh_status_label()
 
     def on_hrir_changed(self, path: str) -> None:
         self._hrir_path = path
-        self.path_edit.setText(path)
-        self.clear_btn.setEnabled(bool(path))
+        builtin = bool(path) and os.path.normpath(path) == str(bundled_default_path())
+        self.profile_name.setText(self.tr("Built-in profile") if builtin else
+                                  os.path.basename(path) or self.tr("None selected"))
+        self.profile_name.setToolTip(path)
+        self.clear_btn.setVisible(bool(path))
+        self.default_btn.setVisible(not builtin)
         self.enable_toggle.setEnabled(bool(path))
+        self._stage_card.setVisible(bool(path))
+        self.default_btn.setProperty("cta", not bool(path))
+        self.default_btn.style().unpolish(self.default_btn)
+        self.default_btn.style().polish(self.default_btn)
         if not path and self._enabled:
             self._enabled = False
-            was_blocked = self.enable_toggle.blockSignals(True)
+            was = self.enable_toggle.blockSignals(True)
             self.enable_toggle.setChecked(False)
-            self.enable_toggle.blockSignals(was_blocked)
+            self.enable_toggle.blockSignals(was)
         self._refresh_status_label()
 
-    # --------------------------------------------------------- input handlers
+    def on_device_variant_changed(self, variant: str) -> None:
+        """Per-device level profiles: reload when the device changes so a
+        wired and a wireless headset keep independent level trims."""
+        if variant and variant != self._device_variant:
+            self._device_variant = variant
+            self._load_profile_for_device()
+            self.push_profile_to_daemon()
+
+    def on_service_connected(self) -> None:
+        """The daemon (re)connected — replay the saved profile so the
+        running chain matches the stage instead of starting flat."""
+        self.push_profile_to_daemon()
+
+    # --------------------------------------------------- profile handlers
 
     def _on_use_default(self) -> None:
-        """Point the daemon at the bundled HRIR. Instant — the file is
-        shipped with the package, no network round-trip."""
         if not has_default():
             QMessageBox.warning(
                 self,
-                "Default HRIR missing",
-                "The bundled default HRIR file is missing — your install "
-                "may be incomplete. Try reinstalling steelvoicemix or "
-                "supply your own HRIR via Browse.",
+                self.tr("Built-in profile missing"),
+                self.tr(
+                    "The bundled sound profile is missing — your install "
+                    "may be incomplete. Load your own with Choose file."
+                ),
             )
             return
         self._daemon.send_command(
@@ -162,38 +294,238 @@ class SurroundTab(QWidget):
             if parent and os.path.isdir(parent):
                 start_dir = parent
         path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Choose HRIR WAV",
-            start_dir,
+            self, self.tr("Choose a sound profile (WAV)"), start_dir,
             "WAV files (*.wav);;All files (*)",
         )
-        if not path:
-            return
-        self._daemon.send_command("set-surround-hrir", path=path)
+        if path:
+            self._daemon.send_command("set-surround-hrir", path=path)
 
     def _on_clear(self) -> None:
         self._daemon.send_command("set-surround-hrir", path=None)
 
     def _on_toggled(self, checked: bool) -> None:
+        self._daemon.send_command("set-surround-enabled", enabled=bool(checked))
+
+    # --------------------------------------------------- stage handlers
+
+    def _on_selection_changed(self, key: str) -> None:
+        self._sync_panel()
+
+    def _on_gain_changing(self, key: str, db: float) -> None:
+        # Live during drag: update the spinbox only, no daemon traffic.
+        if key == self.stage.selected():
+            self._sync_panel()
+
+    def _on_gain_committed(self, key: str, db: float) -> None:
+        # One daemon command + one save per adjustment. The undo snapshot
+        # was already taken on drag_started (before the value moved), so
+        # we do NOT snapshot here — doing so captured the post-change
+        # state and made Undo a no-op for drags.
         self._daemon.send_command(
-            "set-surround-enabled", enabled=bool(checked)
+            "set-surround-channel-gain", channel=key, gain_db=round(db, 2)
         )
+        self._save_profile()
+        self._sync_panel()
+
+    def _on_spin_changed(self, value: float) -> None:
+        key = self.stage.selected()
+        if not key:
+            return
+        ch = self.stage.channels().get(key)
+        if ch and abs(ch.gain_db - value) > 1e-6:
+            self._push_undo()
+            self.stage.set_gain(key, value)
+            self._daemon.send_command(
+                "set-surround-channel-gain", channel=key,
+                gain_db=round(clamp_db(value), 2),
+            )
+            self._save_profile()
+
+    def _on_mute_toggled(self, checked: bool) -> None:
+        key = self.stage.selected()
+        if not key:
+            return
+        self._push_undo()
+        self.stage.set_muted(key, checked)
+        self._daemon.send_command(
+            "set-surround-channel-mute", channel=key, muted=bool(checked)
+        )
+        self._save_profile()
+
+    def _on_solo_toggled(self, checked: bool) -> None:
+        key = self.stage.selected()
+        self.stage.set_solo(key if checked else None)
+        # Solo is a monitoring aid — tell the daemon which channel to
+        # isolate (empty = none).
+        self._daemon.send_command(
+            "set-surround-solo", channel=key if checked else ""
+        )
+        self._refresh_solo_status()
+
+    def _refresh_solo_status(self) -> None:
+        solo = self.stage.solo()
+        if solo:
+            ch = self.stage.channels().get(solo)
+            name = self.tr(ch.label) if ch else solo
+            self.solo_status.setText(
+                self.tr("Solo: {name} — everything else is silenced.").format(name=name)
+            )
+            self.solo_status.setVisible(True)
+        else:
+            self.solo_status.setVisible(False)
+
+    def _on_test(self, key: str | None = None) -> None:
+        # No argument → the toolbar button, which tests the selection.
+        key = key or self.stage.selected()
+        if not key:
+            log.debug("surround: test ignored — no speaker selected")
+            return
+        if not self._enabled:
+            # Nothing to hear yet — don't fire a beep out the default
+            # sink; tell the user to turn surround on first.
+            self.status_label.setText(
+                self.tr("Turn on virtual surround to hear the test tone.")
+            )
+            return
+        self.stage.flash_test(key)  # visual echo on the speaker
+        self._daemon.send_command("surround-test-tone", channel=key)
+
+    def _on_apply_preset(self) -> None:
+        key = self.preset_combo.currentData()
+        self._push_undo()
+        apply_preset(self.stage.channels(), key)
+        self.stage.update()
+        self._push_all_gains()
+        self._save_profile()
+        self._sync_panel()
+
+    def _on_reset_levels(self) -> None:
+        self._push_undo()
+        self.stage.set_channels(default_channels())
+        self._clear_solo()
+        self._push_all_gains()
+        self._save_profile()
+        self._sync_panel()
+
+    def _on_undo(self) -> None:
+        if not self._undo_stack:
+            return
+        snapshot = self._undo_stack.pop()
+        self.stage.set_channels(deserialize(snapshot))
+        self._clear_solo()
+        self._push_all_gains()
+        self._save_profile()
+        self._sync_panel()
+        self.undo_btn.setEnabled(bool(self._undo_stack))
+
+    # --------------------------------------------------------- internals
+
+    def _sync_panel(self) -> None:
+        key = self.stage.selected()
+        ch = self.stage.channels().get(key) if key else None
+        has = ch is not None
+        # LFE has no direction, but it IS a real channel with a level,
+        # so its spinbox + mute stay enabled (it just can't be dragged).
+        self.level_spin.setEnabled(has)
+        self.mute_btn.setEnabled(has)
+        self.solo_btn.setEnabled(has)
+        self.test_btn.setEnabled(has and self._enabled)
+        self.test_btn.setToolTip("" if self._enabled else self.tr("Turn on virtual surround to hear the test tone."))
+        if not ch:
+            return
+        was = self.speaker_combo.blockSignals(True)
+        self.speaker_combo.setCurrentIndex(self.speaker_combo.findData(key))
+        self.speaker_combo.blockSignals(was)
+        # Give the action buttons speaker context for screen readers.
+        for btn, verb in (
+            (self.mute_btn, self.tr("Mute")),
+            (self.solo_btn, self.tr("Hear only")),
+            (self.test_btn, self.tr("Test")),
+        ):
+            btn.setAccessibleName(f"{verb} {self.tr(ch.label)}")
+        self.lfe_hint.setVisible(not ch.positional)
+        was = self.level_spin.blockSignals(True)
+        self.level_spin.setValue(ch.gain_db)
+        self.level_spin.blockSignals(was)
+        was = self.mute_btn.blockSignals(True)
+        self.mute_btn.setChecked(ch.muted)
+        self.mute_btn.blockSignals(was)
+        was = self.solo_btn.blockSignals(True)
+        self.solo_btn.setChecked(self.stage.solo() == key)
+        self.solo_btn.blockSignals(was)
+
+    def _push_all_gains(self) -> None:
+        # ONE batched command for the whole channel set — gain AND mute
+        # for every channel. Two reasons: (1) a preset/reset/undo that
+        # un-mutes a channel must tell the daemon to un-mute it (sending
+        # only muted=True left channels silently dead); (2) sending 16
+        # separate commands respawned the surround chain up to 16 times.
+        # The daemon applies all of these with a single respawn.
+        channels = {
+            key: {"gain_db": round(ch.gain_db, 2), "muted": bool(ch.muted)}
+            for key, ch in self.stage.channels().items()
+        }
+        self._daemon.send_command("set-surround-gains", channels=channels)
+
+    def _clear_solo(self) -> None:
+        """Clear solo on both the widget and the daemon."""
+        self.stage.set_solo(None)
+        was = self.solo_btn.blockSignals(True)
+        self.solo_btn.setChecked(False)
+        self.solo_btn.blockSignals(was)
+        self._daemon.send_command("set-surround-solo", channel="")
+        self._refresh_solo_status()
+
+    def push_profile_to_daemon(self) -> None:
+        """Send the whole saved profile to the daemon. Called on connect
+        and on device switch so the running chain matches what the stage
+        shows — otherwise the daemon starts flat and the UI 'lies'."""
+        self._daemon.send_command("set-surround-solo", channel="")
+        self._push_all_gains()
+
+    def _push_undo(self) -> None:
+        self._undo_stack.append(serialize(self.stage.channels()))
+        # Keep the stack bounded — this is casual undo, not history.
+        del self._undo_stack[:-20]
+        self.undo_btn.setEnabled(True)
 
     def _refresh_status_label(self) -> None:
         if not self._hrir_path:
-            self.status_label.setText(
-                self.tr("Pick an HRIR file to enable surround.")
-            )
+            self.status_label.setText(self.tr("For 5.1 or 7.1 audio on headphones, start with the built-in profile or choose a WAV file."))
+            self.status_label.setStyleSheet("")
         elif self._enabled:
             self.status_label.setText(
-                self.tr(
-                    "🟢 SteelSurround sink active. Set apps to output to "
-                    "SteelSurround for 7.1 → binaural conversion."
-                )
+                self.tr("On. Set an app's output to “SteelSurround” to hear it.")
+            )
+            self.status_label.setStyleSheet(
+                f"color: {ACCENT}; font-size: 11px; font-weight: bold;"
             )
         else:
             self.status_label.setText(
-                self.tr("HRIR ready: {file}. Toggle Enable to load the chain.").format(
-                    file=os.path.basename(self._hrir_path)
-                )
+                self.tr("Surround is off. You can edit speaker levels now or turn it on to listen.")
             )
+            self.status_label.setStyleSheet("")
+
+    # ----------------------------------------------------- persistence
+
+    def _load_profile_for_device(self) -> None:
+        profiles = self._settings.get(_PROFILES_KEY) or {}
+        data = profiles.get(self._device_variant) if isinstance(profiles, dict) else None
+        self.stage.set_channels(deserialize(data))
+        self.stage.set_solo(None)
+        self._refresh_solo_status()
+        self._sync_panel()
+
+    def _save_profile(self) -> None:
+        from ..settings import save as save_settings
+        profiles = self._settings.get(_PROFILES_KEY)
+        if not isinstance(profiles, dict):
+            profiles = {}
+        profiles[self._device_variant] = serialize(self.stage.channels())
+        self._settings[_PROFILES_KEY] = profiles
+        try:
+            save_settings(self._settings)
+        except Exception as e:
+            # A read-only config dir would otherwise silently lose the
+            # user's levels between sessions.
+            log.warning("Could not save surround profile: %s", e)

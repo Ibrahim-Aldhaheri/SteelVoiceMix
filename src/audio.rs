@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use crate::filter_chain::{FilterChainHandle, FilterChainSpec};
 use crate::mic_chain::{MicChainHandle, MicChainSpec};
 use crate::protocol::{EqBand, EqChannel, EqState, MicState, NUM_BANDS};
-use crate::surround_chain::{SurroundChainHandle, SurroundChainSpec};
+use crate::surround_chain::{SurroundChainHandle, SurroundChainSpec, SurroundGains};
 
 pub const GAME_SINK: &str = "SteelGame";
 pub const CHAT_SINK: &str = "SteelChat";
@@ -47,6 +47,44 @@ pub const MANAGED_SINK_PREFIX: &str = "Steel";
 /// try to escape, we refuse. This is the enforcement point for the
 /// path whether it arrived over the IPC socket, from daemon.json, or
 /// from a running-chain rewire.
+/// One `pw-link` edge: (output port, input port).
+type LinkEdge = (String, String);
+
+/// Decide what to add and what to remove so the live link graph matches
+/// `expected`. Split out from `check_links_alive` because the rest of
+/// that function is `pw-link` shelling and can't be unit-tested.
+///
+/// The removal rule is deliberately narrow: an edge is only a candidate
+/// for deletion when its OUTPUT port is one we already claim in
+/// `expected`. That confines pruning to nodes the daemon owns
+/// (`effect_output.Steel*`), so a user's own stream playing straight to
+/// the headset, or anything WirePlumber wires up between unrelated
+/// nodes, is never touched. Within that scope a second destination is
+/// unambiguously wrong: our chains are single-destination by design.
+fn reconcile_links(
+    expected: &[LinkEdge],
+    existing: &std::collections::HashSet<LinkEdge>,
+) -> (Vec<LinkEdge>, Vec<LinkEdge>) {
+    let wanted: std::collections::HashSet<&LinkEdge> = expected.iter().collect();
+    let owned_outputs: std::collections::HashSet<&str> =
+        expected.iter().map(|(from, _)| from.as_str()).collect();
+
+    let missing: Vec<LinkEdge> = expected
+        .iter()
+        .filter(|edge| !existing.contains(*edge))
+        .cloned()
+        .collect();
+    let mut extra: Vec<LinkEdge> = existing
+        .iter()
+        .filter(|edge| owned_outputs.contains(edge.0.as_str()) && !wanted.contains(*edge))
+        .cloned()
+        .collect();
+    // HashSet iteration order is not stable; sort so logs and tests are
+    // deterministic.
+    extra.sort();
+    (missing, extra)
+}
+
 fn hrir_path_is_safe(path: &std::path::Path) -> bool {
     match path.to_str() {
         // Non-UTF-8 paths can't be rendered into the config either.
@@ -99,6 +137,13 @@ pub struct SinkManager {
     /// User-supplied HRIR WAV path. None means surround is unconfigured
     /// — `enable_surround` will refuse until this is set.
     surround_hrir: Option<PathBuf>,
+    /// Per-channel level trims (dB) for the surround stage editor,
+    /// keyed by channel: FL FR FC LFE RL RR SL SR. Baked into the chain
+    /// config as gain nodes; a change respawns the chain, exactly like
+    /// an EQ band change respawns its channel chain. Direction is fixed
+    /// by the HRIR and is NOT represented here — only level. See
+    /// surround_chain::render_conf and STATUS.md.
+    surround_gains: SurroundGains,
     /// Live surround chain handle when the chain is running. Dropping
     /// it kills the spawned pipewire child and removes the conf file.
     surround_chain: Option<SurroundChainHandle>,
@@ -153,6 +198,7 @@ impl SinkManager {
             eq_state,
             surround_enabled,
             surround_hrir,
+            surround_gains: SurroundGains::default(),
             surround_chain: None,
             mic_state,
             mic_chain: None,
@@ -471,11 +517,9 @@ impl SinkManager {
                 current_out = Some(line.trim().to_string());
             }
         }
+        let (missing, extra) = reconcile_links(&expected, &existing);
         let mut relinked = false;
-        for (from, to) in &expected {
-            if existing.contains(&(from.clone(), to.clone())) {
-                continue;
-            }
+        for (from, to) in &missing {
             warn!("pw-link edge missing — re-establishing {from} → {to}");
             let res = Command::new("pw-link")
                 .args([from, to])
@@ -501,6 +545,32 @@ impl SinkManager {
                     );
                 }
                 Err(e) => warn!("pw-link spawn failed for {from} → {to}: {e}"),
+            }
+        }
+        for (from, to) in &extra {
+            // A second live path out of a node we own is the classic
+            // echo: the same audio arriving twice with different
+            // latency (e.g. an EQ chain still feeding the headset
+            // directly while it also feeds the surround chain). The
+            // watchdog could only ever ADD links before, so once such an
+            // edge appeared nothing removed it — not even a daemon
+            // restart, since whatever created it isn't ours to kill.
+            warn!("pw-link unexpected edge — removing {from} → {to}");
+            let res = Command::new("pw-link")
+                .args(["-d", from, to])
+                .stderr(Stdio::piped())
+                .stdout(Stdio::null())
+                .output();
+            match res {
+                Ok(out) if out.status.success() => {
+                    info!("Unlinked stray {from} → {to}");
+                    relinked = true;
+                }
+                Ok(out) => warn!(
+                    "pw-link -d failed: {from} → {to}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Err(e) => warn!("pw-link -d spawn failed for {from} → {to}: {e}"),
             }
         }
         relinked
@@ -657,6 +727,7 @@ impl SinkManager {
         let spec = SurroundChainSpec {
             hrir_path: &path,
             playback_target: &headset,
+            gains: &self.surround_gains,
         };
         match SurroundChainHandle::spawn(&spec) {
             Some(handle) => {
@@ -672,6 +743,98 @@ impl SinkManager {
                 );
             }
         }
+    }
+
+    /// Re-apply the current gains by respawning the surround chain if it
+    /// is running. The convolver `gain` is a config-time value, so a
+    /// change is picked up by regenerating the conf and restarting the
+    /// child. No-op when the chain isn't up (the gains still persist for
+    /// the next spawn).
+    ///
+    /// What this deliberately does NOT do is call
+    /// `rewire_all_headphone_channels`. The headphone-path *target* is
+    /// unchanged by a gain tweak — it's still
+    /// `effect_input.SteelSurround` — so tearing down and rebuilding the
+    /// three EQ chains is pure waste. Measured on target, the old path
+    /// took ~8 s per level change (four filter-chain children respawned,
+    /// each paying its own `pw-link` retry sleeps) with the sink mutex
+    /// held throughout; consecutive edits queued into a rebuild storm.
+    ///
+    /// The one thing that genuinely breaks on respawn is the links INTO
+    /// the new surround node, since the old node id is gone:
+    /// - EQ on: the EQ chains survive; re-issuing `pw-link` is enough,
+    ///   and `check_links_alive` is exactly that reconciler.
+    /// - EQ off: the bare `module-loopback`s targeted the old node and
+    ///   pulse loopbacks do not re-resolve their sink, so those do have
+    ///   to be reloaded.
+    fn respawn_surround_if_running(&mut self) {
+        if self.surround_chain.is_none() {
+            return;
+        }
+        if let Some(handle) = self.surround_chain.take() {
+            handle.shutdown();
+        }
+        self.spawn_surround_chain();
+        if self.surround_chain.is_none() {
+            return;
+        }
+        if self.eq_enabled {
+            // Twice, with a short gap: the capture node registers with
+            // the rest of the filter chain, but if the reconciler runs a
+            // hair early the first pass is a no-op and the second one
+            // catches it. Cheap — one `pw-link -lo` per pass — and it
+            // avoids waiting on the periodic watchdog tick.
+            self.check_links_alive();
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            self.check_links_alive();
+        } else {
+            self.rewire_all_headphone_channels();
+        }
+    }
+
+    /// Set one surround channel's level (dB). Clamped to the editable
+    /// range inside `SurroundGains`. Returns false for an unknown key.
+    /// Direction is HRIR-fixed and intentionally not adjustable here.
+    pub fn set_surround_channel_gain(&mut self, channel: &str, gain_db: f32) -> bool {
+        if !self.surround_gains.set_gain(channel, gain_db) {
+            warn!("Unknown surround channel: {channel}");
+            return false;
+        }
+        self.respawn_surround_if_running();
+        true
+    }
+
+    pub fn set_surround_channel_mute(&mut self, channel: &str, muted: bool) -> bool {
+        if !self.surround_gains.set_mute(channel, muted) {
+            warn!("Unknown surround channel: {channel}");
+            return false;
+        }
+        self.respawn_surround_if_running();
+        true
+    }
+
+    /// Solo one channel (empty string clears). A monitoring aid — the
+    /// soloed channel plays, the rest are silenced until solo clears.
+    pub fn set_surround_solo(&mut self, channel: &str) {
+        let key = if channel.is_empty() { None } else { Some(channel) };
+        self.surround_gains.set_solo(key);
+        self.respawn_surround_if_running();
+    }
+
+    /// Apply gain + mute for many channels, then respawn ONCE. Presets /
+    /// reset / undo use this so they don't respawn the chain per channel.
+    pub fn set_surround_gains_batch(&mut self, entries: &[(String, f32, bool)]) {
+        for (key, db, muted) in entries {
+            self.surround_gains.set_gain(key, *db);
+            self.surround_gains.set_mute(key, *muted);
+        }
+        self.respawn_surround_if_running();
+    }
+
+    /// Whether the surround chain is currently running — used to gate
+    /// the test tone so it can't leak to the default sink.
+    pub fn surround_chain_running(&self) -> bool {
+        self.surround_chain.is_some()
     }
 
     /// Where the headphone-path channels (Game / Chat / Media) should
@@ -1585,5 +1748,103 @@ fn cleanup_stale_modules() {
                 unload_module(id);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod link_reconcile_tests {
+    use super::reconcile_links;
+    use std::collections::HashSet;
+
+    fn e(from: &str, to: &str) -> (String, String) {
+        (from.to_string(), to.to_string())
+    }
+
+    const HEADSET: &str = "alsa_output.usb-SteelSeries_Arctis_Nova_Pro_Wireless-00.analog-stereo";
+
+    fn surround_expected() -> Vec<(String, String)> {
+        vec![
+            e("effect_output.SteelSurround:output_FL", &format!("{HEADSET}:playback_FL")),
+            e("effect_output.SteelSurround:output_FR", &format!("{HEADSET}:playback_FR")),
+            e("effect_output.SteelGameEQ:output_FL", "effect_input.SteelSurround:playback_FL"),
+            e("effect_output.SteelGameEQ:output_FR", "effect_input.SteelSurround:playback_FR"),
+        ]
+    }
+
+    #[test]
+    fn healthy_graph_needs_no_changes() {
+        let expected = surround_expected();
+        let existing: HashSet<_> = expected.iter().cloned().collect();
+        let (missing, extra) = reconcile_links(&expected, &existing);
+        assert!(missing.is_empty());
+        assert!(extra.is_empty());
+    }
+
+    #[test]
+    fn severed_edge_is_reported_missing() {
+        let expected = surround_expected();
+        let mut existing: HashSet<_> = expected.iter().cloned().collect();
+        existing.remove(&expected[0]);
+        let (missing, extra) = reconcile_links(&expected, &existing);
+        assert_eq!(missing, vec![expected[0].clone()]);
+        assert!(extra.is_empty());
+    }
+
+    #[test]
+    fn dry_path_alongside_surround_is_pruned() {
+        // The echo shape: the Game EQ chain feeds the surround chain AND
+        // still feeds the headset directly, so the same audio arrives
+        // twice with different latency.
+        let expected = surround_expected();
+        let mut existing: HashSet<_> = expected.iter().cloned().collect();
+        existing.insert(e(
+            "effect_output.SteelGameEQ:output_FL",
+            &format!("{HEADSET}:playback_FL"),
+        ));
+        let (missing, extra) = reconcile_links(&expected, &existing);
+        assert!(missing.is_empty());
+        assert_eq!(
+            extra,
+            vec![e(
+                "effect_output.SteelGameEQ:output_FL",
+                &format!("{HEADSET}:playback_FL")
+            )]
+        );
+    }
+
+    #[test]
+    fn foreign_edges_are_never_pruned() {
+        // Anything whose output port we don't already claim is somebody
+        // else's audio — a browser on the headset, WirePlumber wiring up
+        // unrelated nodes. Pruning those would break the user's sound.
+        let expected = surround_expected();
+        let mut existing: HashSet<_> = expected.iter().cloned().collect();
+        existing.insert(e("firefox:output_FL", &format!("{HEADSET}:playback_FL")));
+        existing.insert(e(
+            "alsa_input.usb-SteelSeries_Arctis_Nova_Pro_Wireless-00.mono-fallback:capture_MONO",
+            "capture.SteelMic:input_MONO",
+        ));
+        existing.insert(e("SteelGame:monitor_FL", "input.loopback-6233-15:input_FL"));
+        let (missing, extra) = reconcile_links(&expected, &existing);
+        assert!(missing.is_empty());
+        assert!(extra.is_empty(), "must not prune foreign edges: {extra:?}");
+    }
+
+    #[test]
+    fn stale_target_after_surround_toggles_off_is_pruned() {
+        // Surround off: EQ chains should feed the headset. An edge left
+        // over from when they fed the surround chain is stale.
+        let expected = vec![
+            e("effect_output.SteelGameEQ:output_FL", &format!("{HEADSET}:playback_FL")),
+        ];
+        let mut existing: HashSet<_> = expected.iter().cloned().collect();
+        existing.insert(e(
+            "effect_output.SteelGameEQ:output_FL",
+            "effect_input.SteelSurround:playback_FL",
+        ));
+        let (missing, extra) = reconcile_links(&expected, &existing);
+        assert!(missing.is_empty());
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].1, "effect_input.SteelSurround:playback_FL");
     }
 }

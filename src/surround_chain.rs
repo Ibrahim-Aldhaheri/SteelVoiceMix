@@ -66,6 +66,86 @@ use log::{info, warn};
 /// the EQ chain's `effect_*` naming convention.
 const CHAIN_NAME: &str = "SteelSurround";
 
+/// Channel keys in the fixed 7.1 order used everywhere in this module
+/// and by the GUI stage editor.
+pub const SURROUND_CHANNELS: [&str; 8] =
+    ["fl", "fr", "fc", "lfe", "rl", "rr", "sl", "sr"];
+
+/// Per-channel level state for the surround stage editor.
+///
+/// This is the ONLY thing the stage editor changes about the audio:
+/// each channel's LEVEL (a gain node baked into the chain). Direction
+/// is fixed by the HRIR and is deliberately absent here — see
+/// STATUS.md. A change respawns the chain, the same way an EQ band
+/// change respawns its channel chain.
+#[derive(Clone, Debug)]
+pub struct SurroundGains {
+    /// dB per channel, in SURROUND_CHANNELS order. Clamped to
+    /// [-24, +6] on the way in.
+    db: [f32; 8],
+    muted: [bool; 8],
+    /// When Some, only that channel is audible (monitoring aid). Index
+    /// into SURROUND_CHANNELS.
+    solo: Option<usize>,
+}
+
+impl Default for SurroundGains {
+    fn default() -> Self {
+        SurroundGains {
+            db: [0.0; 8],
+            muted: [false; 8],
+            solo: None,
+        }
+    }
+}
+
+impl SurroundGains {
+    pub fn index_of(key: &str) -> Option<usize> {
+        SURROUND_CHANNELS.iter().position(|&k| k == key)
+    }
+
+    /// Set a channel's level in dB, clamped to the editable range.
+    /// Returns false if the key is unknown.
+    pub fn set_gain(&mut self, key: &str, db: f32) -> bool {
+        match Self::index_of(key) {
+            Some(i) => {
+                self.db[i] = db.clamp(-24.0, 6.0);
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn set_mute(&mut self, key: &str, muted: bool) -> bool {
+        match Self::index_of(key) {
+            Some(i) => {
+                self.muted[i] = muted;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Set the solo channel (None clears). Unknown key clears solo.
+    pub fn set_solo(&mut self, key: Option<&str>) {
+        self.solo = key.and_then(Self::index_of);
+    }
+
+    /// Effective linear amplitude multiplier for a channel, accounting
+    /// for mute and solo. 0.0 when silenced.
+    pub fn linear(&self, i: usize) -> f32 {
+        if self.muted[i] {
+            return 0.0;
+        }
+        if let Some(s) = self.solo {
+            if s != i {
+                return 0.0;
+            }
+        }
+        10.0_f32.powf(self.db[i] / 20.0)
+    }
+}
+
 /// Where the spawned pipewire child's config file lives.
 fn conf_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)?;
@@ -87,6 +167,8 @@ pub struct SurroundChainSpec<'a> {
     /// the EQ chain (WirePlumber occasionally adds an extra link to
     /// the default sink, creating a feedback loop with EasyEffects).
     pub playback_target: &'a str,
+    /// Per-channel level trims from the stage editor.
+    pub gains: &'a SurroundGains,
 }
 
 /// Live surround chain instance. Drop or `shutdown()` to tear it down.
@@ -99,7 +181,7 @@ impl SurroundChainHandle {
     pub fn spawn(spec: &SurroundChainSpec) -> Option<Self> {
         let dir = conf_dir()?;
         let conf_path = dir.join(format!("{CHAIN_NAME}.conf"));
-        let conf = render_conf(spec.hrir_path);
+        let conf = render_conf(spec.hrir_path, spec.gains);
         if let Err(e) = write_conf(&conf_path, &conf) {
             warn!(
                 "Failed to write surround conf {}: {e}",
@@ -132,41 +214,60 @@ impl SurroundChainHandle {
         // and the user had to toggle surround off→on to recover.
         // Retry with backoff (~500 ms × 8 attempts = up to 4 s) so
         // we cover that window without a wasteful fixed long sleep.
+        // Both channels are retried in ONE loop rather than a full retry
+        // loop per channel. The old shape paid the settling delay twice
+        // (FR re-slept 500 ms even though the node was demonstrably up,
+        // FL having just linked), which doubled the cost of every
+        // respawn — and a level tweak in the stage editor respawns.
+        // First delay is short, then it backs off, so the common case
+        // (~150 ms) is fast and a cold-boot WirePlumber that takes
+        // seconds to enumerate is still covered (~4 s total).
         let playback_node = format!("effect_output.{CHAIN_NAME}");
-        for ch in ["FL", "FR"] {
-            let from = format!("{playback_node}:output_{ch}");
-            let to = format!("{}:playback_{ch}", spec.playback_target);
-            let mut linked = false;
-            let mut last_err = String::new();
-            for attempt in 0..8 {
-                std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut pending: Vec<(String, String)> = ["FL", "FR"]
+            .iter()
+            .map(|ch| {
+                (
+                    format!("{playback_node}:output_{ch}"),
+                    format!("{}:playback_{ch}", spec.playback_target),
+                )
+            })
+            .collect();
+        let mut last_err = String::new();
+        for attempt in 0..9 {
+            let delay = match attempt {
+                0 => 150,
+                1 => 250,
+                _ => 500,
+            };
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            pending.retain(|(from, to)| {
                 let res = Command::new("pw-link")
-                    .args([&from, &to])
+                    .args([from, to])
                     .stderr(Stdio::piped())
                     .stdout(Stdio::null())
                     .output();
                 match res {
                     Ok(out) if out.status.success() => {
-                        info!(
-                            "Linked {from} → {to} (attempt {})",
-                            attempt + 1
-                        );
-                        linked = true;
-                        break;
+                        info!("Linked {from} → {to} (attempt {})", attempt + 1);
+                        false
                     }
                     Ok(out) => {
-                        last_err = String::from_utf8_lossy(&out.stderr)
-                            .trim()
-                            .to_string();
+                        last_err =
+                            String::from_utf8_lossy(&out.stderr).trim().to_string();
+                        true
                     }
-                    Err(e) => last_err = e.to_string(),
+                    Err(e) => {
+                        last_err = e.to_string();
+                        true
+                    }
                 }
+            });
+            if pending.is_empty() {
+                break;
             }
-            if !linked {
-                warn!(
-                    "pw-link {from} → {to} failed after retries: {last_err}"
-                );
-            }
+        }
+        for (from, to) in &pending {
+            warn!("pw-link {from} → {to} failed after retries: {last_err}");
         }
 
         Some(SurroundChainHandle { child, conf_path })
@@ -206,7 +307,7 @@ fn write_conf(path: &Path, contents: &str) -> std::io::Result<()> {
 /// LFE is treated as a centre channel: its convolvers reuse the FC
 /// HRIR slices (channels 6 and 13). They're declared as separate
 /// nodes so the input fan-out stays one-to-one.
-fn render_conf(hrir: &Path) -> String {
+fn render_conf(hrir: &Path, gains: &SurroundGains) -> String {
     let hrir_str = hrir.display().to_string();
 
     // Convolver nodes — (node-name, HRIR-channel-index). Layout is
@@ -235,29 +336,41 @@ fn render_conf(hrir: &Path) -> String {
     ];
 
     let mut nodes: Vec<String> = Vec::new();
-    // One `copy` per input channel — gives us a single point to fan
-    // out into the two ear-specific convolvers.
-    for key in ["fl", "fr", "fc", "lfe", "rl", "rr", "sl", "sr"] {
+    // One `copy` per input channel — a single fan-out point into the
+    // two ear convolvers. The per-channel LEVEL trim from the stage
+    // editor is applied by the convolver's own `gain` config parameter
+    // (see below), NOT by a separate node.
+    for key in SURROUND_CHANNELS {
         nodes.push(format!(
             r#"                    {{ type = builtin name = {key}_copy label = copy }}"#,
         ));
     }
     for (name, channel) in convolvers {
+        // The convolver's `gain` config parameter scales the impulse
+        // response — a documented, config-time value applied when the IR
+        // loads, so it does NOT depend on a control-port init (an
+        // earlier `linear` gain node relied on the `Mult` control port,
+        // which did not attenuate on hardware). gain = 0.0 when the
+        // channel is muted or soloed away. Both ear convolvers for a
+        // channel share the channel's gain, so the L/R balance from the
+        // HRIR is preserved.
+        //
         // blocksize=512 pins the FFT partition size so the convolver
-        // doesn't auto-replan its plan when the graph's quantum
-        // shifts (KDE volume slider / wine / Discord can all yank
-        // the global quantum down to 32, and a 14-instance convolver
-        // re-planning all at once is a major glitch source — see
-        // PipeWire bug #4013 and EasyEffects #1567 for the upstream
-        // discussion). 512 samples is ~10 ms convolution latency,
-        // imperceptible for games. tailsize is left default so the
-        // convolver uses the natural IR length from the HeSuVi WAV.
+        // doesn't auto-replan when the graph's quantum shifts (KDE
+        // volume slider / wine / Discord can yank the global quantum to
+        // 32, and a 14-instance re-plan is a major glitch source — see
+        // PipeWire bug #4013 and EasyEffects #1567). tailsize is left
+        // default so the convolver uses the natural IR length.
+        let key = name.rsplit_once('_').map(|(p, _)| p).unwrap_or(name);
+        let mult = SurroundGains::index_of(key)
+            .map(|i| gains.linear(i))
+            .unwrap_or(1.0);
         nodes.push(format!(
             r#"                    {{
                         type  = builtin
                         name  = {name}
                         label = convolver
-                        config = {{ filename = "{hrir}" channel = {channel} blocksize = 512 }}
+                        config = {{ filename = "{hrir}" channel = {channel} blocksize = 512 gain = {mult:.5} }}
                     }}"#,
             hrir = hrir_str,
         ));
@@ -287,6 +400,8 @@ fn render_conf(hrir: &Path) -> String {
 
     let mut links: Vec<String> = Vec::new();
     for (input_key, conv_prefix) in fan_out {
+        // copy → both ear convolvers (level is baked into the
+        // convolver's gain config, so there's no intermediate node).
         links.push(format!(
             r#"                    {{ output = "{input_key}_copy:Out"  input = "{conv_prefix}_l:In" }}"#,
         ));
@@ -410,3 +525,105 @@ context.modules = [
         name = CHAIN_NAME,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_gains_are_unity() {
+        let g = SurroundGains::default();
+        for i in 0..8 {
+            assert!((g.linear(i) - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn gain_is_clamped_to_range() {
+        let mut g = SurroundGains::default();
+        assert!(g.set_gain("fl", 999.0));
+        // +6 dB max ≈ 1.995 linear.
+        assert!(g.linear(0) < 2.01);
+        assert!(g.set_gain("fl", -999.0));
+        // -24 dB min ≈ 0.063 linear.
+        assert!(g.linear(0) < 0.07 && g.linear(0) > 0.0);
+    }
+
+    #[test]
+    fn mute_silences_only_that_channel() {
+        let mut g = SurroundGains::default();
+        assert!(g.set_mute("fc", true));
+        let fc = SurroundGains::index_of("fc").unwrap();
+        assert_eq!(g.linear(fc), 0.0);
+        let fl = SurroundGains::index_of("fl").unwrap();
+        assert!((g.linear(fl) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn solo_silences_all_but_one() {
+        let mut g = SurroundGains::default();
+        g.set_solo(Some("sr"));
+        let sr = SurroundGains::index_of("sr").unwrap();
+        for i in 0..8 {
+            if i == sr {
+                assert!(g.linear(i) > 0.0);
+            } else {
+                assert_eq!(g.linear(i), 0.0);
+            }
+        }
+        g.set_solo(None);
+        for i in 0..8 {
+            assert!(g.linear(i) > 0.0);
+        }
+    }
+
+    #[test]
+    fn unknown_channel_is_rejected() {
+        let mut g = SurroundGains::default();
+        assert!(!g.set_gain("nope", 0.0));
+        assert!(!g.set_mute("nope", true));
+        assert!(SurroundGains::index_of("nope").is_none());
+    }
+
+    #[test]
+    fn muted_channel_gets_zero_convolver_gain() {
+        // Level is applied via the convolver's `gain` config parameter
+        // (config-time, no control-port dependency). A muted channel
+        // must render gain = 0 on BOTH of its ear convolvers.
+        let mut g = SurroundGains::default();
+        g.set_mute("fl", true);
+        let conf = render_conf(std::path::Path::new("/tmp/x.wav"), &g);
+        for node in ["fl_l", "fl_r"] {
+            // Find the convolver block for this node and confirm gain=0.
+            let idx = conf.find(&format!("name  = {node}\n")).unwrap_or_else(|| {
+                panic!("convolver {node} not found")
+            });
+            let block = &conf[idx..idx + 220];
+            assert!(
+                block.contains("gain = 0.00000"),
+                "{node} should have gain 0 when muted; got: {block}"
+            );
+        }
+        // An un-muted channel stays at unity.
+        let fr_idx = conf.find("name  = fr_l\n").unwrap();
+        assert!(conf[fr_idx..fr_idx + 220].contains("gain = 1.00000"));
+    }
+
+    #[test]
+    fn gain_uses_convolver_config_not_a_linear_node() {
+        // Regression guard against the reverted approach: no separate
+        // `_gain` linear nodes, and the level lives in the convolver
+        // config's `gain =` field.
+        let mut g = SurroundGains::default();
+        g.set_gain("sr", -6.0);
+        let conf = render_conf(std::path::Path::new("/tmp/x.wav"), &g);
+        assert!(!conf.contains("label = linear"), "no linear gain nodes");
+        assert!(!conf.contains("_gain:In"), "no gain-node links");
+        assert!(conf.contains("gain = "), "convolver gain not rendered");
+        // sr at -6 dB ≈ 0.501 on its convolvers.
+        let idx = conf.find("name  = sr_l\n").unwrap();
+        assert!(conf[idx..idx + 220].contains("gain = 0.50119"));
+    }
+}
+
+

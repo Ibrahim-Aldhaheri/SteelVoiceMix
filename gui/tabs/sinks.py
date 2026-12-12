@@ -3,6 +3,8 @@ per-channel digital volume boost."""
 
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QComboBox,
@@ -19,6 +21,7 @@ from ..widgets import (
     ToggleSwitch,
     alpha_badge,
     card,
+    disclosure,
     labelled_toggle,
 )
 
@@ -185,11 +188,22 @@ class _ChannelBoostRow:
 
 
 class SinksTab(QWidget):
-    def __init__(self, daemon_client, parent=None):
+    def __init__(self, daemon_client, parent=None, *, settings: dict):
         super().__init__(parent)
         self._daemon = daemon_client
+        self._settings = settings
         self._media_enabled = False
         self._hdmi_enabled = False
+        self._media_reenable_timer = QTimer(self)
+        self._media_reenable_timer.setSingleShot(True)
+        self._media_reenable_timer.timeout.connect(
+            lambda: self.media_btn.setEnabled(True)
+        )
+        self._hdmi_reenable_timer = QTimer(self)
+        self._hdmi_reenable_timer.setSingleShot(True)
+        self._hdmi_reenable_timer.timeout.connect(
+            lambda: self.hdmi_btn.setEnabled(True)
+        )
 
         layout = QVBoxLayout(self)
         layout.setSpacing(12)
@@ -197,18 +211,21 @@ class SinksTab(QWidget):
 
         # Virtual sinks card -------------------------------------------
         media_row = QHBoxLayout()
-        media_lbl = QLabel(self.tr("🎵  Media"))
+        media_lbl = QLabel(self.tr("Media"))
         media_lbl.setFixedWidth(80)
         self.media_btn = QPushButton(self.tr("Add Media"))
+        media_lbl.setBuddy(self.media_btn)
         self.media_btn.clicked.connect(self._toggle_media)
         media_row.addWidget(media_lbl)
-        media_row.addWidget(self.media_btn, 1)
+        self.media_btn.setMinimumWidth(150)
+        media_row.addWidget(self.media_btn)
+        media_row.addStretch(1)
 
         # HDMI is marked ALPHA — author hasn't actually run it through
         # a real TV/AVR yet. Functionality wires up; the badge tells
         # users to expect rough edges until it's hardware-verified.
         hdmi_row = QHBoxLayout()
-        hdmi_lbl = QLabel(self.tr("📺  HDMI"))
+        hdmi_lbl = QLabel(self.tr("HDMI"))
         hdmi_lbl.setFixedWidth(80)
         hdmi_alpha = alpha_badge(
             tooltip=self.tr(
@@ -217,10 +234,13 @@ class SinksTab(QWidget):
             )
         )
         self.hdmi_btn = QPushButton(self.tr("Add HDMI"))
+        hdmi_lbl.setBuddy(self.hdmi_btn)
         self.hdmi_btn.clicked.connect(self._toggle_hdmi)
         hdmi_row.addWidget(hdmi_lbl)
         hdmi_row.addWidget(hdmi_alpha, 0)
-        hdmi_row.addWidget(self.hdmi_btn, 1)
+        self.hdmi_btn.setMinimumWidth(150)
+        hdmi_row.addWidget(self.hdmi_btn)
+        hdmi_row.addStretch(1)
 
         sinks_help = QLabel(
             self.tr(
@@ -229,8 +249,9 @@ class SinksTab(QWidget):
                 "of the headset."
             )
         )
+        sinks_help.setWordWrap(True)
         sinks_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
         sinks_help.setWordWrap(True)
 
@@ -252,17 +273,17 @@ class SinksTab(QWidget):
         )
         self.auto_route_toggle.toggled.connect(self._toggle_auto_route)
 
-        layout.addWidget(card(self.tr("Auto-Routing"), auto_row))
+        auto_card = card(self.tr("Auto-Routing"), auto_row)
 
         # Volume boost card --------------------------------------------
         # One row per output channel. Game/Chat are always available
         # (they're the headset's own sinks). Media/HDMI follow the
         # corresponding sink's loaded state — see _refresh_boost_avail.
         self._boost_rows: dict[str, _ChannelBoostRow] = {
-            "game": _ChannelBoostRow("game", self.tr("🎮  Game"), daemon_client),
-            "chat": _ChannelBoostRow("chat", self.tr("💬  Chat"), daemon_client),
-            "media": _ChannelBoostRow("media", self.tr("🎵  Media"), daemon_client),
-            "hdmi": _ChannelBoostRow("hdmi", self.tr("📺  HDMI"), daemon_client),
+            "game": _ChannelBoostRow("game", self.tr("Game"), daemon_client),
+            "chat": _ChannelBoostRow("chat", self.tr("Chat"), daemon_client),
+            "media": _ChannelBoostRow("media", self.tr("Media"), daemon_client),
+            "hdmi": _ChannelBoostRow("hdmi", self.tr("HDMI"), daemon_client),
         }
         boost_help = QLabel(
             self.tr(
@@ -272,22 +293,20 @@ class SinksTab(QWidget):
             )
         )
         boost_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
         boost_help.setWordWrap(True)
         # Refresh the boost-row text via tr() — using class-level
         # gettext-style strings here so the section labels stay in
         # one .ts context. (The labels passed into _ChannelBoostRow
         # already came from self.tr() above.)
-        layout.addWidget(
-            card(
+        boost_card = card(
                 self.tr("Volume Boost"),
                 self._boost_rows["game"].layout,
                 self._boost_rows["chat"].layout,
                 self._boost_rows["media"].layout,
                 self._boost_rows["hdmi"].layout,
                 boost_help,
-            )
         )
         self._refresh_boost_avail()
 
@@ -299,7 +318,18 @@ class SinksTab(QWidget):
         # audio doesn't silently die. Targets are chosen from a live
         # `pactl list sinks/sources short` enumeration so the user
         # picks an actual device that exists on their system.
-        layout.addWidget(self._build_redirect_card())
+        redirect_card = self._build_redirect_card()
+        self.advanced_disclosure = disclosure(
+            self.tr("Advanced routing and volume"),
+            auto_card,
+            boost_card,
+            redirect_card,
+            description=self.tr(
+                "Optional automation and amplification. Media and HDMI above "
+                "work without changing these settings."
+            ),
+        )
+        layout.addWidget(self.advanced_disclosure)
 
         layout.addStretch(1)
 
@@ -311,14 +341,7 @@ class SinksTab(QWidget):
         live from pactl so it always reflects what's actually
         plugged in. Saved as `redirect_{sink|source}_on_{connect|
         disconnect}_{enabled,target}` in settings.json."""
-        s = self._settings if hasattr(self, "_settings") else None
-        # Daemon-tab pattern: Sinks tab gets settings via the GUI
-        # settings dict passed to the parent window. We don't have
-        # that dependency here today; we fall back to reading via
-        # gui.settings.load() each call.
-        from ..settings import load as load_settings
-        settings = load_settings()
-        self._settings_cache = settings  # keep reference
+        settings = self._settings
 
         rows: list = []
 
@@ -338,7 +361,9 @@ class SinksTab(QWidget):
                 bool(settings.get(f"redirect_{kind}_enabled", False))
             )
             combo = QComboBox()
-            combo.setMinimumWidth(280)
+            toggle.setAccessibleName(label)
+            combo.setAccessibleName(label)
+            combo.setMinimumWidth(200)
             combo.setEnabled(toggle.isChecked())
             self._populate_redirect_combo(combo, kind, settings)
             toggle.toggled.connect(
@@ -369,11 +394,11 @@ class SinksTab(QWidget):
         )
         help_lbl.setWordWrap(True)
         help_lbl.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
 
         refresh_row = QHBoxLayout()
-        refresh_btn = QPushButton(self.tr("🔄  Refresh device lists"))
+        refresh_btn = QPushButton(self.tr("Refresh device lists"))
         refresh_btn.setToolTip(
             self.tr("Re-enumerate available sinks and sources via pactl.")
         )
@@ -401,7 +426,7 @@ class SinksTab(QWidget):
         combo.clear()
         combo.addItem(self.tr("(none — keep current default)"), "")
         list_kind = "sinks" if "sink" in kind else "sources"
-        if shutil.which("pactl"):
+        if not os.environ.get("STEELVOICEMIX_STUB_SYSTEM") and shutil.which("pactl"):
             try:
                 r = subprocess.run(
                     ["pactl", "list", list_kind, "short"],
@@ -421,31 +446,29 @@ class SinksTab(QWidget):
     def _on_redirect_toggled(
         self, kind: str, checked: bool, combo: QComboBox,
     ) -> None:
-        self._settings_cache[f"redirect_{kind}_enabled"] = bool(checked)
-        save_settings(self._settings_cache)
+        self._settings[f"redirect_{kind}_enabled"] = bool(checked)
+        save_settings(self._settings)
         combo.setEnabled(checked)
 
     def _on_redirect_target_changed(
         self, kind: str, combo: QComboBox,
     ) -> None:
         target = combo.currentData() or ""
-        self._settings_cache[f"redirect_{kind}_target"] = str(target)
-        save_settings(self._settings_cache)
+        self._settings[f"redirect_{kind}_target"] = str(target)
+        save_settings(self._settings)
 
     def _refresh_all_redirect_combos(self) -> None:
         """Re-enumerate device lists for all four redirect combos.
         Useful when the user plugs/unplugs a device and wants the
         target dropdown to pick it up without restarting the GUI."""
-        from ..settings import load as load_settings
-        settings = load_settings()
-        self._settings_cache = settings
+
         for kind in (
             "sink_on_connect", "sink_on_disconnect",
             "source_on_connect", "source_on_disconnect",
         ):
             combo = getattr(self, f"_redirect_{kind}_combo", None)
             if combo is not None:
-                self._populate_redirect_combo(combo, kind, settings)
+                self._populate_redirect_combo(combo, kind, self._settings)
 
     # ------------------------------------------------- public state queries
 
@@ -465,9 +488,9 @@ class SinksTab(QWidget):
             self.tr("Remove Media") if enabled else self.tr("Add Media")
         )
         self.media_btn.setToolTip(
-            "Destroy the SteelMedia virtual sink"
+            self.tr("Remove the Media output")
             if enabled
-            else "Create a SteelMedia virtual sink that bypasses the ChatMix dial"
+            else self.tr("Add a Media output that bypasses the ChatMix dial")
         )
         self._refresh_boost_avail()
 
@@ -477,9 +500,9 @@ class SinksTab(QWidget):
             self.tr("Remove HDMI") if enabled else self.tr("Add HDMI")
         )
         self.hdmi_btn.setToolTip(
-            "Destroy the SteelHDMI virtual sink"
+            self.tr("Remove the HDMI output")
             if enabled
-            else "Create a SteelHDMI virtual sink that loops to your HDMI output"
+            else self.tr("Add an HDMI output that loops to your HDMI device")
         )
         self._refresh_boost_avail()
 
@@ -512,13 +535,13 @@ class SinksTab(QWidget):
         # Disable the button until the daemon confirms the change so quick
         # double-clicks don't queue conflicting commands.
         self.media_btn.setEnabled(False)
-        QTimer.singleShot(600, lambda: self.media_btn.setEnabled(True))
+        self._media_reenable_timer.start(600)
 
     def _toggle_hdmi(self) -> None:
         cmd = "remove-hdmi-sink" if self._hdmi_enabled else "add-hdmi-sink"
         self._daemon.send_command(cmd)
         self.hdmi_btn.setEnabled(False)
-        QTimer.singleShot(600, lambda: self.hdmi_btn.setEnabled(True))
+        self._hdmi_reenable_timer.start(600)
 
     def _toggle_auto_route(self, checked: bool) -> None:
         self._daemon.send_command(

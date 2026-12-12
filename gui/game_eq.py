@@ -27,11 +27,14 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import os
 import re
 import shlex
 import shutil
 import subprocess
 from copy import deepcopy
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
@@ -103,6 +106,7 @@ def _bundled_asm_index() -> dict[str, str]:
     return _asm_index_cache
 
 
+@lru_cache(maxsize=4)
 def _runtime_aliases(channel: str) -> dict[str, str]:
     """Load runtime application name → preset display name map for
     `channel` from gui/presets/runtime_aliases.json. Returns
@@ -135,6 +139,12 @@ def _runtime_aliases(channel: str) -> dict[str, str]:
             )
         out[lk] = value
     return out
+
+
+def _exact_alias(identity: str) -> str | None:
+    aliases = _runtime_aliases("game")
+    key = identity.lower()
+    return aliases.get(key) or aliases.get(key + ".exe")
 
 
 def match_asm_preset(game_name: str) -> str | None:
@@ -197,14 +207,17 @@ def find_preset_bands(preset_name: str) -> list[dict] | None:
 # --------------------------------------------------------------- watcher
 
 
-class GameWatcher(QThread):
-    """Background thread that publishes the set of active candidate-
-    game clients seen on PipeWire. Emits `games_changed(dict)` on
-    every poll tick — keys are `application.name` strings, values
-    are booleans for whether the client is on SteelGame. The
-    orchestrator dedupes on its side and decides what to do."""
+@dataclass(frozen=True)
+class GameStream:
+    name: str
+    binary: str
+    on_game: bool
 
-    games_changed = Signal(dict)
+
+class GameWatcher(QThread):
+    """Publish candidate streams without separating identity from route."""
+
+    games_changed = Signal(object)
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -223,10 +236,8 @@ class GameWatcher(QThread):
             # increments while games stay empty. Earlier change-only
             # emission stalled `_consecutive_empty_ticks` at 1 forever
             # because the empty→empty transitions never fired.
-            snapshot: dict[str, bool] = {}
-            for name, on_game in scanned:
-                snapshot[name] = snapshot.get(name, False) or on_game
-            self.games_changed.emit(snapshot)
+            if scanned is not None:
+                self.games_changed.emit(scanned)
             # msleep yields cooperatively so stop() flips promptly
             # rather than after a full 2-second wait.
             for _ in range(_POLL_INTERVAL_MS // 50):
@@ -282,33 +293,26 @@ class GameWatcher(QThread):
     })
 
     @staticmethod
-    def _scan() -> list[tuple[str, bool]]:
-        """Read sink-inputs and return `(application.name, on_steel_game)`
-        tuples for every active client that looks like it could be a
-        game. We do NOT filter out clients that aren't on SteelGame —
-        the user may not have routed games there, and a silent miss
-        is the worst possible UX. The orchestrator decides whether
-        to apply the EQ based on the on_steel_game flag.
+    def _scan() -> list[GameStream] | None:
+        """Read active streams, or return None on probe failure (not an exit).
 
-        pactl's verbose listing groups one block per sink-input with
-        a `Sink: <id>` header and an indented `Properties:` section.
-        We identify SteelGame membership two ways — via `Sink: <id>`
-        cross-referenced against `pactl list sinks short`, and via
-        the `node.target` property if set. Either match wins."""
+        Prefer the resolved sink to a requested node.target. Keep off-route
+        streams so the UI can explain how to route game audio.
+        """
         try:
             sinks = subprocess.run(
                 ["pactl", "list", "sinks", "short"],
-                capture_output=True, text=True, timeout=3,
+                capture_output=True, text=True, timeout=3, env={**os.environ, 'LC_ALL': 'C'},
             )
             r = subprocess.run(
                 ["pactl", "list", "sink-inputs"],
-                capture_output=True, text=True, timeout=4,
+                capture_output=True, text=True, timeout=4, env={**os.environ, 'LC_ALL': 'C'},
             )
         except Exception as e:
             log.debug("pactl probe failed: %s", e)
-            return []
+            return None
         if r.returncode != 0:
-            return []
+            return None
 
         # Build sink-id → name map from the short listing.
         # Format: "<id>\t<name>\t<module>\t<format>\t<state>"
@@ -319,37 +323,28 @@ class GameWatcher(QThread):
                 if len(parts) >= 2 and parts[0].isdigit():
                     id_to_name[parts[0]] = parts[1]
 
-        out: list[tuple[str, bool]] = []
+        out: list[GameStream] = []
         sink_id: str | None = None
         node_target: str | None = None
         app_name: str | None = None
         app_binary: str | None = None
 
-        ignored_apps = GameWatcher._IGNORED_APPS
+        ignored_apps = {s.lower() for s in GameWatcher._IGNORED_APPS}
         ignored_bins = GameWatcher._IGNORED_BINARIES
 
         def flush() -> None:
-            if not app_name:
+            binary = re.split(r'[\\/]', app_binary or '')[-1]
+            name = app_name or binary
+            if not name or binary.lower().removesuffix('.exe') in ignored_bins:
                 return
-            if app_name in ignored_apps:
-                return
-            if app_binary and app_binary in ignored_bins:
-                return
+            # ALSA wrappers can label a real game's stream. Never lift
+            # browser/media/voice exclusions on the strength of a title.
+            if name.lower() in ignored_apps:
+                wrapper = name.lower() in {'steam', 'alsa plug-in', 'alsa plug-in [pulseaudio]'}
+                if not (wrapper and _exact_alias(binary)):
+                    return
             sink_name = id_to_name.get(sink_id) if sink_id else None
-            on_game = False
-            # Multiple ways to recognise SteelGame routing:
-            #  1. Sink id resolves to "SteelGame".
-            #  2. node.target property is "SteelGame".
-            #  3. Sink id resolves to a name CONTAINING "SteelGame"
-            #     (covers EQ/surround chain intermediates like
-            #     SteelGameEQ that some Pipewire builds expose as
-            #     virtual sinks rather than effect nodes).
-            if sink_name == _GAME_SINK:
-                on_game = True
-            elif sink_name and _GAME_SINK in sink_name:
-                on_game = True
-            if node_target == _GAME_SINK:
-                on_game = True
+            on_game = (sink_name or node_target) in {_GAME_SINK, 'SteelGameEQ'}
             # Per-scan log fires every 2 s × per sink-input on
             # SteelGame — easily 90 lines/min with one game running.
             # DEBUG-only so the journal stays readable; bring it back
@@ -360,7 +355,7 @@ class GameWatcher(QThread):
                 app_name, app_binary, sink_id, sink_name,
                 node_target, on_game,
             )
-            out.append((app_name, on_game))
+            out.append(GameStream(name, binary, on_game))
 
         for raw in r.stdout.splitlines():
             stripped = raw.strip()
@@ -449,11 +444,11 @@ class GameProfileManager(QObject):
         self._active_preset: str | None = persisted_active or None
         # On rehydration the daemon may have restarted in between and
         # dropped the auto-applied EQ. Force a re-push the first time
-        # `_resolve_preset` confirms the same preset is still wanted —
+        # the stream selection confirms the same preset is still wanted —
         # without this, `target == self._active_preset` short-circuits
         # _reconcile and the daemon's flat EQ never gets the bands.
         self._rehydrated_needs_reapply: bool = bool(persisted_active)
-        self._current_games: dict[str, bool] = {}
+        self._streams: list[GameStream] = []
         self._last_seen: dict[str, bool] = {}
         # Counts consecutive watcher ticks where no candidate-game
         # client was seen. Used to gate _exit so a transient empty
@@ -479,28 +474,12 @@ class GameProfileManager(QObject):
         string PipeWire reports rather than typing it."""
         return dict(self._last_seen)
 
-    def on_games_changed(self, games: dict) -> None:
-        """Watcher tick: react to {app.name: on_steel_game}. Always
-        cache the latest seen list (UI uses it). EQ swaps only run
-        when the toggle is on, and we *always* reconcile against
-        desired state — not just on edge transitions — so flipping
-        the toggle on while a game is already running still loads
-        the matching preset (the previous edge-only logic missed
-        that case)."""
-        self._last_seen = dict(games)
-        # Emit a "detected" event for UI feedback regardless of
-        # whether the toggle is on — the user wants to see what's
-        # being seen even before they enable the auto-switch.
-        if games:
-            top = sorted(games.keys())[0]
-            preset = self._resolve_preset(games)
-            on_game = games.get(top, False)
-            self.detected_changed.emit(top, preset, on_game)
-        else:
-            self.detected_changed.emit("", None, False)
-
-        self._current_games = dict(games)
-        self._reconcile()
+    def on_games_changed(self, streams: list[GameStream]) -> None:
+        self._streams = streams
+        self._last_seen = {}
+        for stream in streams:
+            self._last_seen[stream.name] = self._last_seen.get(stream.name, False) or stream.on_game
+        self._reconcile(tick=True)
 
     def reconcile(self) -> None:
         """Public re-entry point. Called when the toggle flips so
@@ -508,20 +487,20 @@ class GameProfileManager(QObject):
         next tick is up to 2 s away)."""
         self._reconcile()
 
-    def _reconcile(self) -> None:
-        """Bring auto-applied preset into agreement with desired
-        state, computed from `_current_games` + the toggle."""
+    def _reconcile(self, tick: bool = False) -> None:
+        """Use one stream decision for both the status and the Game bands."""
         auto_on = self._settings.get("auto_game_eq_enabled", False)
-        games = self._current_games
+        name, target, routed = self._select_stream()
+        self.detected_changed.emit(name, target, routed)
         # Track consecutive empty-games ticks so we can grace-period
         # the exit. A single empty tick (game's sink-input disappeared
         # for half a second during a cutscene) shouldn't trigger a
         # chain respawn — that's the audible "jamming" the user
         # reported when game audio shifts position. Reset to 0 on
-        # any tick where we DID see games.
-        if games:
+        # any tick where we DID match a game. A failed poll is not a tick.
+        if target:
             self._consecutive_empty_ticks = 0
-        else:
+        elif tick:
             self._consecutive_empty_ticks += 1
         # Reconcile snapshot — only logged when something the
         # reconciler actually decides on changes. Per-tick spam
@@ -531,7 +510,7 @@ class GameProfileManager(QObject):
         # log at INFO.
         snapshot = (
             bool(auto_on),
-            tuple(sorted(games.keys())),
+            name, target, routed,
             self._active_preset,
             # Bucket empty_ticks so a steadily-growing counter on a
             # quiet desktop doesn't keep firing the log either.
@@ -541,7 +520,7 @@ class GameProfileManager(QObject):
             log.debug(
                 "Auto game-EQ reconcile: auto_on=%s games=%s active_preset=%r "
                 "empty_ticks=%d",
-                auto_on, list(games.keys()), self._active_preset,
+                auto_on, name, self._active_preset,
                 self._consecutive_empty_ticks,
             )
             self._last_reconcile_snapshot = snapshot
@@ -549,18 +528,13 @@ class GameProfileManager(QObject):
             if self._active_preset is not None:
                 self._exit()
             return
-        if games:
-            target = self._resolve_preset(games)
-            if target is None:
-                # Couldn't match anything — leave any active preset
-                # in place (we don't want to thrash) but log.
-                return
+        if target:
             if self._active_preset is None:
-                self._enter(games)
+                self._enter(name, target)
             elif target != self._active_preset:
-                self._switch(games)
+                self._switch(name, target)
             elif self._rehydrated_needs_reapply:
-                self._reapply(games)
+                self._reapply(name)
             self._rehydrated_needs_reapply = False
         else:
             # Grace period: only declare the games gone after
@@ -576,39 +550,36 @@ class GameProfileManager(QObject):
 
     # ---------------------------------------------------- transitions
 
-    def _resolve_preset(self, games) -> str | None:
-        """Return the preset name to apply for any of `games`, or
-        None if nothing maps. Manual bindings (ordered list, first
-        match wins) take precedence over ASM fuzzy matches.
-
-        Resolution order:
-          1. Walk the ordered binding list. For each entry whose
-             `game` matches an active game name, return its preset.
-          2. Fall back to fuzzy-matching every active game against
-             the bundled ASM library; return the first hit."""
+    def _select_stream(self) -> tuple[str, str | None, bool]:
+        """Ordered manual overrides, exact identities, then friendly-name guesses."""
+        streams = sorted(self._streams, key=lambda s: (not s.on_game, s.name, s.binary))
         bindings = self._settings.get("game_eq_bindings") or []
-        active = set(games)
-        if isinstance(bindings, list):
-            for entry in bindings:
-                if not isinstance(entry, dict):
-                    continue
-                if entry.get("game") in active:
-                    return entry.get("preset") or None
-        else:
-            # Legacy dict shape — load() migrates on next save, but
-            # be defensive for in-memory dicts that pre-date this.
-            for name in sorted(active):
-                override = bindings.get(name)
-                if override:
-                    return override
-        for name in sorted(active):
-            asm = match_asm_preset(name)
-            if asm:
-                return asm
-        return None
+        if isinstance(bindings, dict):
+            bindings = [{'game': k, 'preset': v} for k, v in sorted(bindings.items())]
+        for entry in bindings:
+            if isinstance(entry, dict) and entry.get('preset'):
+                for s in streams:
+                    if entry.get('game') == s.name:
+                        return s.name, entry['preset'], s.on_game
+        for s in streams:
+            for identity in (s.binary, re.split(r'[\\/]', s.name)[-1]):
+                preset = _exact_alias(identity)
+                if preset:
+                    return identity, preset, s.on_game
+        for s in streams:
+            label = re.split(r'[\\/]', s.name)[-1].lower().removesuffix('.exe')
+            if (label.startswith(('wine', 'proton', 'alsa plug-in', 'steam')) or
+                    'launcher' in label or s.name == s.binary):
+                continue
+            preset = match_asm_preset(s.name)
+            if preset:
+                return s.name, preset, s.on_game
+        if streams:
+            return streams[0].name, None, streams[0].on_game
+        return '', None, False
 
     def _apply_preset(
-        self, preset_name: str, bands: list, games: dict
+        self, preset_name: str, bands: list, game_label: str
     ) -> None:
         """Push bands to the daemon, sync GUI signals, fire toast.
         Shared by _enter / _switch / _reapply."""
@@ -617,14 +588,13 @@ class GameProfileManager(QObject):
         )
         self.bands_to_load.emit(bands)
         self.applied_changed.emit(preset_name)
-        game_label = next(iter(games), "") if games else ""
+
         self._notify(
             f"{game_label} → {preset_name}" if game_label else preset_name
         )
 
-    def _enter(self, games) -> None:
-        preset_name = self._resolve_preset(games)
-        log.info("Auto game-EQ enter: games=%s → preset=%r", games, preset_name)
+    def _enter(self, name, preset_name) -> None:
+        log.info("Auto game-EQ enter: game=%s → preset=%r", name, preset_name)
         if not preset_name:
             return
         bands = find_preset_bands(preset_name)
@@ -657,10 +627,9 @@ class GameProfileManager(QObject):
             "(first band: %s)",
             len(bands), bands[0] if bands else None,
         )
-        self._apply_preset(preset_name, bands, games)
+        self._apply_preset(preset_name, bands, name)
 
-    def _switch(self, games) -> None:
-        new_preset = self._resolve_preset(games)
+    def _switch(self, name, new_preset) -> None:
         if new_preset == self._active_preset or new_preset is None:
             return
         bands = find_preset_bands(new_preset)
@@ -668,13 +637,13 @@ class GameProfileManager(QObject):
             return
         log.info(
             "Auto game-EQ: switching from %r to %r (games=%s)",
-            self._active_preset, new_preset, games,
+            self._active_preset, new_preset, name,
         )
         self._active_preset = new_preset
         self._persist_runtime_state()
-        self._apply_preset(new_preset, bands, games)
+        self._apply_preset(new_preset, bands, name)
 
-    def _reapply(self, games) -> None:
+    def _reapply(self, name) -> None:
         """Re-push the active preset's bands to the daemon without
         re-snapshotting. Triggered when the GUI rehydrates a prior
         session whose daemon may have lost the EQ across a restart."""
@@ -694,7 +663,7 @@ class GameProfileManager(QObject):
             "have lost it across a restart)",
             preset_name,
         )
-        self._apply_preset(preset_name, bands, games)
+        self._apply_preset(preset_name, bands, name)
 
     def _exit(self) -> None:
         if self._snapshot_bands is None:

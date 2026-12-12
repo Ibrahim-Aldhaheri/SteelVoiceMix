@@ -55,7 +55,15 @@ from ..settings import (
     rename_favourite,
     save as save_settings,
 )
-from ..widgets import NoWheelComboBox, NoWheelSlider, card, labelled_toggle
+from ..widgets import (
+    NoWheelComboBox,
+    themed_icon,
+    NoWheelSlider,
+    card,
+    disclosure,
+    labelled_toggle,
+    notice,
+)
 
 
 # Common parametric-EQ preset JSONs use 10 filter slots
@@ -163,7 +171,6 @@ class EqualizerTab(QWidget):
         self,
         daemon_client,
         settings: dict,
-        game_eq_manager=None,
         voice_test=None,
         parent=None,
     ):
@@ -172,11 +179,8 @@ class EqualizerTab(QWidget):
         # Settings dict is shared with the rest of the GUI so favourite
         # changes persist alongside overlay/profile prefs.
         self._settings = settings
-        # GameProfileManager — used by the Auto Game-EQ card at the
-        # bottom of the page. We hold it so the binding-add dropdown
-        # can read latest_seen() and the "currently detected" line
-        # can subscribe to detected_changed.
-        self._game_eq_manager = game_eq_manager
+        # Attached once the manager can reference this tab's band state.
+        self._game_eq_manager = None
         # Shared VoiceTestService — drives the Hear Yourself button
         # that replaces the Test Audio card when the user is on the
         # Mic channel. Owned by MixerGUI so the Microphone tab and
@@ -286,40 +290,20 @@ class EqualizerTab(QWidget):
         )
         self.eq_toggle.toggled.connect(self._toggle_enabled)
 
-        # Per-channel selector: tune [Game] and [Chat] independently.
-        # Sliders display the selected channel's bands; switching the
-        # combo loads that channel's stored values. Emoji icons match
-        # the Home-tab convention (🎮 / 💬).
-        ch_row = QHBoxLayout()
-        ch_row.addWidget(QLabel(self.tr("Channel")))
+        # Channel selector sits on the preset row below (see
+        # preset_picker_row) rather than in a card of its own — the
+        # Equalizer / Preset / Favourites cards used to stack three
+        # sparse headers above the sliders and push the actual bands
+        # below the fold. Everything above the sliders is now one
+        # compact toolbar card.
         self.channel_combo = NoWheelComboBox()
         self.channel_combo.setMinimumWidth(140)
         self.channel_combo.currentTextChanged.connect(self._on_channel_changed)
-        ch_row.addWidget(self.channel_combo, 1)
         # Populate channel combo for the initial sink state (Game + Chat
         # always; Media/HDMI added if their sinks are enabled). Sink
         # toggles fire on_media_sink_changed / on_hdmi_sink_changed and
         # we re-run this populate to keep the combo in sync.
         self._refresh_channel_combo()
-
-        # Banner shown when Auto Game-EQ has overridden the Game
-        # channel. While this is visible, the Game-channel sliders +
-        # preset combo are read-only (any change would be clobbered
-        # by the next watcher tick anyway). The banner lives inside
-        # the Equalizer card so it stays put as the user scrolls
-        # through preset / bands / favourites cards below.
-        self.auto_lock_banner = QLabel("")
-        self.auto_lock_banner.setStyleSheet(
-            "background: #FF9800; color: white; "
-            "padding: 6px 10px; border-radius: 6px; "
-            "font-size: 11px; font-weight: bold;"
-        )
-        self.auto_lock_banner.setWordWrap(True)
-        self.auto_lock_banner.hide()
-
-        layout.addWidget(card(
-            self.tr("Equalizer"), enable_row, ch_row, self.auto_lock_banner,
-        ))
 
         # Preset row: searchable dropdown filtered by the current channel,
         # plus Load / Save / Delete actions. The combo is editable so the
@@ -334,6 +318,10 @@ class EqualizerTab(QWidget):
         # truncated. SearchableSelect bakes in: search field at the
         # top of the popup, instant substring filter, keyboard nav,
         # wheel events ignored.
+        preset_picker_row.addWidget(QLabel(self.tr("Channel")))
+        preset_picker_row.addWidget(self.channel_combo)
+        preset_picker_row.addSpacing(12)
+        preset_picker_row.addWidget(QLabel(self.tr("Preset")))
         self.preset_combo = SearchableSelect()
         self.preset_combo.setMinimumWidth(220)
         self.preset_combo.currentIndexChanged.connect(self._on_preset_index_changed)
@@ -347,6 +335,7 @@ class EqualizerTab(QWidget):
         # Limited to MAX_FAVOURITES_PER_CHANNEL on each channel; trying
         # to add a sixth pops a message asking the user to clear one.
         self.preset_fav_btn = QPushButton("☆")
+        self.preset_fav_btn.setAccessibleName(self.tr("Favourite preset"))
         self.preset_fav_btn.setFixedWidth(36)
         self.preset_fav_btn.setToolTip(
             self.tr("Favourite this preset (up to {n} per channel)").format(
@@ -389,7 +378,6 @@ class EqualizerTab(QWidget):
         preset_btn_row.addWidget(self.preset_delete_btn)
         preset_btn_row.addStretch(1)
 
-        layout.addWidget(card(self.tr("Preset"), preset_picker_row, preset_btn_row))
         # Populate the combo for the initial channel before any signals fire.
         self._refresh_preset_combo()
 
@@ -405,12 +393,33 @@ class EqualizerTab(QWidget):
             self.tr("No favourites yet — tap ★ next to a preset to pin it here.")
         )
         self.favourites_empty_hint.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
-        self.favourites_card_layout.addLayout(self.favourites_buttons_row)
-        self.favourites_card_layout.addWidget(self.favourites_empty_hint)
-        layout.addWidget(card(self.tr("Favourites"), self.favourites_card_layout))
+        # Favourites live as a compact inline row prefixed with a small
+        # "Favourites" caption, not a card of their own.
+        fav_line = QHBoxLayout()
+        fav_line.setSpacing(6)
+        fav_caption = QLabel(self.tr("Favourites"))
+        fav_caption.setObjectName("help-text")
+        fav_line.addWidget(fav_caption)
+        fav_line.addLayout(self.favourites_buttons_row)
+        fav_line.addWidget(self.favourites_empty_hint)
+        fav_line.addStretch(1)
+        self.favourites_card_layout.addLayout(fav_line)
+
+        # One consolidated toolbar card: enable + banner, then the
+        # channel/preset/star row, then the preset action buttons, then
+        # the favourites line. Replaces three stacked cards.
+        layout.addWidget(card(
+            None,
+            enable_row,
+            preset_picker_row,
+            preset_btn_row,
+            self.favourites_card_layout,
+        ))
         self._refresh_favourites_card()
+        self.auto_game_card = self._build_auto_game_card()
+        layout.addWidget(self.auto_game_card)
 
         # 10 vertical sliders, one per band. The musical name + frequency
         # labels are populated dynamically from the current channel's
@@ -473,7 +482,7 @@ class EqualizerTab(QWidget):
             freq_lbl = QLabel("")
             freq_lbl.setAlignment(Qt.AlignCenter)
             freq_lbl.setStyleSheet(
-                "font-size: 9px; color: palette(placeholder-text);"
+                "color: palette(text);"
             )
             self.band_freq_labels.append(freq_lbl)
             band_col.addWidget(freq_lbl)
@@ -494,7 +503,7 @@ class EqualizerTab(QWidget):
             )
         )
         eq_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
         eq_help.setWordWrap(True)
 
@@ -604,30 +613,32 @@ class EqualizerTab(QWidget):
         # Test-audio card ----------------------------------------------
         test_row = QHBoxLayout()
         self.test_audio_combo = NoWheelComboBox()
+        self.test_audio_combo.setAccessibleName(self.tr("Test audio signal"))
         for label, _factory in TEST_AUDIO_CATALOGUE:
             self.test_audio_combo.addItem(self.tr(label))
         self.test_audio_combo.setMinimumWidth(200)
         test_row.addWidget(self.test_audio_combo, 1)
-        self.test_play_btn = QPushButton(self.tr("▶ Play"))
+        self.test_play_btn = QPushButton(self.tr("Play"))
+        self.test_play_btn.setIcon(themed_icon("media-playback-start"))
+        self.test_play_btn.setProperty("themeIconNames", ["media-playback-start"])
         self.test_play_btn.clicked.connect(self._on_test_play)
-        self.test_stop_btn = QPushButton("⏹")
-        self.test_stop_btn.setFixedWidth(36)
+        self.test_stop_btn = QPushButton(self.tr("Stop"))
+        self.test_stop_btn.setIcon(themed_icon("media-playback-stop"))
+        self.test_stop_btn.setProperty("themeIconNames", ["media-playback-stop"])
         self.test_stop_btn.clicked.connect(self._on_test_stop)
         self.test_stop_btn.setEnabled(False)
         test_row.addWidget(self.test_play_btn)
         test_row.addWidget(self.test_stop_btn)
-        test_warn = QLabel(
+        # Hearing-safety warning as the standard advisory strip rather
+        # than shouty all-caps orange text — the band + border already
+        # signal caution, so the copy can be calm and readable.
+        test_warn = notice(
             self.tr(
-                "⚠ Drop system volume to ~10–20% BEFORE pressing Play. "
-                "These clips are intentionally whisper-quiet to protect "
-                "your hearing, but if your headset gain or system volume "
-                "is high they can still be uncomfortable. Hit Stop "
-                "immediately if anything feels too loud."
+                "Turn your system volume down to about 10–20% before "
+                "pressing Play. These clips are intentionally quiet, but "
+                "high headset gain can still make them loud. Press Stop "
+                "if anything feels uncomfortable."
             )
-        )
-        test_warn.setWordWrap(True)
-        test_warn.setStyleSheet(
-            "font-size: 11px; font-weight: bold; color: #FF9800;"
         )
         test_help = QLabel(
             self.tr(
@@ -638,25 +649,25 @@ class EqualizerTab(QWidget):
         )
         test_help.setWordWrap(True)
         test_help.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
         # Test Audio card — for ear-checking output-channel EQ. We
         # cache the widget so _on_channel_changed can hide it when
         # the user switches to Mic (where Test Audio doesn't make
         # sense — a noise generator wouldn't go through the mic).
         self.test_audio_card = card(self.tr("Test Audio"), test_warn, test_row, test_help)
-        layout.addWidget(self.test_audio_card)
 
         # Hear Yourself card — only visible on the Mic channel.
         # Shares the VoiceTestService with the Microphone tab so
         # toggling either button toggles both.
         self.voice_test_card = self._build_voice_test_card()
-        layout.addWidget(self.voice_test_card)
 
-        # Auto Game-EQ card — lives on the EQ page (rather than
-        # buried in Settings) so users find it where they manage
-        # their EQ.
-        layout.addWidget(self._build_auto_game_card())
+        self.testing_disclosure = disclosure(
+            self.tr("Listening checks"),
+            self.test_audio_card,
+            self.voice_test_card,
+        )
+        layout.addWidget(self.testing_disclosure)
 
         # Apply initial channel-dependent visibility now that all
         # the channel-conditional cards are constructed.
@@ -684,7 +695,7 @@ class EqualizerTab(QWidget):
         )
         help_lbl.setWordWrap(True)
         help_lbl.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
+            "color: palette(text);"
         )
 
         if self._voice_test is not None:
@@ -720,6 +731,8 @@ class EqualizerTab(QWidget):
         Mic. Hear Yourself is only meaningful on Mic — hides
         elsewhere."""
         is_mic = (channel == "mic")
+        if hasattr(self, "auto_game_card"):
+            self.auto_game_card.setVisible(channel == "game")
         if hasattr(self, "test_audio_card"):
             self.test_audio_card.setVisible(not is_mic)
         if hasattr(self, "voice_test_card"):
@@ -733,7 +746,7 @@ class EqualizerTab(QWidget):
         directly to the GameProfileManager for runtime state and to
         settings.json for persistence."""
         auto_row, self.auto_game_toggle = labelled_toggle(
-            self.tr("Auto-switch EQ when a known game launches"),
+            self.tr("Auto Game EQ"),
             badge="ALPHA",
         )
         self.auto_game_toggle.setChecked(
@@ -741,21 +754,14 @@ class EqualizerTab(QWidget):
         )
         self.auto_game_toggle.toggled.connect(self._toggle_auto_game)
 
-        self.detected_label = QLabel(self.tr("Currently detected: none"))
+        self.detected_label = QLabel()
         # Force plain text: this label shows a PipeWire application.name
         # harvested from other running apps (any local process can set
         # an arbitrary stream name). The default AutoText format would
         # render name-embedded HTML, allowing UI spoofing inside our GUI.
         self.detected_label.setTextFormat(Qt.PlainText)
         self.detected_label.setWordWrap(True)
-        self.detected_label.setStyleSheet(
-            "font-size: 10px; padding: 4px 0; "
-            "color: palette(placeholder-text);"
-        )
-        if self._game_eq_manager is not None:
-            self._game_eq_manager.detected_changed.connect(
-                self._on_detected_changed
-            )
+        self._on_detected_changed("", None, False)
 
         self.bindings_table = QTableWidget(0, 3)
         self.bindings_table.setHorizontalHeaderLabels(
@@ -790,32 +796,22 @@ class EqualizerTab(QWidget):
         bindings_btns.addWidget(del_btn)
         bindings_btns.addStretch(1)
 
-        help_lbl = QLabel(
-            self.tr(
-                "When on, the app watches PipeWire for active audio "
-                "clients and applies a matching ASM preset to the Game "
-                "channel. The table below overrides the auto-match — bind "
-                "the same preset to several games to share one tuning. "
-                "Closing the game restores whatever EQ you had before. "
-                "Note: the EQ only takes effect when the game's audio is "
-                "routed to SteelGame; if the status above says 'not on "
-                "SteelGame', move the stream via your system audio "
-                "settings or pavucontrol."
-            )
-        )
-        help_lbl.setWordWrap(True)
-        help_lbl.setStyleSheet(
-            "font-size: 10px; color: palette(placeholder-text);"
-        )
-
         return card(
-            self.tr("Auto Game-EQ"),
+            None,
             auto_row,
             self.detected_label,
-            self.bindings_table,
-            bindings_btns,
-            help_lbl,
+            disclosure(
+                self.tr("Manual bindings"), self.bindings_table, bindings_btns,
+                description=self.tr("Bind an audio stream name to a Game preset. "
+                                    "The first matching binding wins."),
+            ),
         )
+
+    def attach_game_eq_manager(self, manager) -> None:
+        self._game_eq_manager = manager
+        manager.detected_changed.connect(self._on_detected_changed)
+        manager.applied_changed.connect(self._on_auto_applied)
+        manager.bands_to_load.connect(self._on_auto_bands_load)
 
     def _toggle_auto_game(self, checked: bool) -> None:
         self._settings["auto_game_eq_enabled"] = checked
@@ -845,7 +841,7 @@ class EqualizerTab(QWidget):
     def _on_auto_applied(self, preset_name: str) -> None:
         """GameProfileManager signal: Auto Game-EQ has applied a
         preset (preset_name truthy) or restored the user snapshot
-        (empty string). Update the status banner, sync the preset
+        (empty string). Sync the preset
         combo to the auto-loaded preset (or the user's pre-game
         preset on restore), and force a slider re-render."""
         was_engaged = self._auto_applied_preset is not None
@@ -857,15 +853,7 @@ class EqualizerTab(QWidget):
                 self._pre_auto_preset_game = self._active_preset_by_channel.get(
                     "game", ""
                 )
-            self.auto_lock_banner.setText(
-                self.tr(
-                    "🎮 Auto Game-EQ active — preset: {preset}. Sliders "
-                    "are still editable; your tweaks stay until the next "
-                    "game change or until you close the game (at which "
-                    "point your pre-game EQ is restored)."
-                ).format(preset=preset_name)
-            )
-            self.auto_lock_banner.show()
+
             self._active_preset_by_channel["game"] = preset_name
             self._persist_active_presets()
             if self._current_channel == "game":
@@ -878,9 +866,7 @@ class EqualizerTab(QWidget):
                         self.preset_combo.blockSignals(was_blocked)
                 self._render_sliders_for_channel("game")
         else:
-            # Disengaging — restore both the banner and the preset
-            # combo to whatever the user had selected pre-game.
-            self.auto_lock_banner.hide()
+            # Restore the selection shown before the game started.
             previous = getattr(self, "_pre_auto_preset_game", "") or ""
             self._active_preset_by_channel["game"] = previous
             self._persist_active_presets()
@@ -904,46 +890,18 @@ class EqualizerTab(QWidget):
     def _on_detected_changed(
         self, name: str, preset, on_steel_game: bool
     ) -> None:
-        if not name:
-            self.detected_label.setText(self.tr("Currently detected: none"))
-            self.detected_label.setStyleSheet(
-                "font-size: 10px; padding: 4px 0; "
-                "color: palette(placeholder-text);"
-            )
-            return
-        preset_part = (
-            f" → {preset}" if preset else self.tr(" (no preset match)")
-        )
-        if on_steel_game:
-            # We confirmed the sink-input is on SteelGame — EQ will
-            # be audible.
-            self.detected_label.setText(
-                self.tr("Currently detected: {name}{suffix}").format(
-                    name=name, suffix=preset_part,
-                )
-            )
-            self.detected_label.setStyleSheet(
-                "font-size: 10px; padding: 4px 0; color: #4CAF50;"
-            )
+        if not self.auto_game_toggle.isChecked():
+            text = self.tr("Off — turn on to select a preset when a game plays audio.")
+        elif not name:
+            text = self.tr("Waiting for game audio — start playback in your game.")
+        elif not preset:
+            text = self.tr("No matching preset for {name}. Open Manual bindings to choose one.")
+        elif not on_steel_game:
+            text = self.tr("Detected: {name} → {preset}. Stream not routed to SteelGame in this scan. "
+                           "Select SteelGame for the game in system audio settings.")
         else:
-            # The EQ command IS sent regardless — the manager doesn't
-            # gate on this flag — but if PipeWire didn't report a
-            # SteelGame routing for this stream, the EQ change might
-            # not be audible. Two cases: (a) the user really has the
-            # game on a different sink, (b) PipeWire's metadata-based
-            # routing hides the SteelGame target from pactl. Reword
-            # so the user knows it's a "maybe" not a "definitely
-            # won't work".
-            self.detected_label.setText(
-                self.tr(
-                    "Currently detected: {name}{suffix} — EQ applied; "
-                    "if you don't hear a change, route the game to "
-                    "SteelGame in your system audio settings"
-                ).format(name=name, suffix=preset_part)
-            )
-            self.detected_label.setStyleSheet(
-                "font-size: 10px; padding: 4px 0; color: #FF9800;"
-            )
+            text = self.tr("Selected on SteelGame: {preset}\nAudio stream: {name}")
+        self.detected_label.setText(text.format(name=name, preset=preset))
 
     def _bindings_list(self) -> list[dict]:
         """Read the bindings list from settings, normalising the
@@ -1351,15 +1309,18 @@ class EqualizerTab(QWidget):
         active, and the daemon spawns it on demand. UserData carries
         the bare channel key ('game', 'chat', 'media', 'hdmi', 'mic')
         so internal lookups don't have to parse the emoji prefix."""
+        # Plain-text labels — emoji prefixes rendered as tofu boxes where
+        # no emoji font matched. The userData key drives all lookups, so
+        # the display text is cosmetic.
         labels = [
-            ("game", self.tr("🎮 Game")),
-            ("chat", self.tr("💬 Chat")),
+            ("game", self.tr("Game")),
+            ("chat", self.tr("Chat")),
         ]
         if self._media_sink_enabled:
-            labels.append(("media", self.tr("🎵 Media")))
+            labels.append(("media", self.tr("Media")))
         if self._hdmi_sink_enabled:
-            labels.append(("hdmi", self.tr("📺 HDMI")))
-        labels.append(("mic", self.tr("🎙 Microphone")))
+            labels.append(("hdmi", self.tr("HDMI")))
+        labels.append(("mic", self.tr("Microphone")))
 
         was_blocked = self.channel_combo.blockSignals(True)
         try:
@@ -1945,13 +1906,20 @@ class EqualizerTab(QWidget):
         name = self._selected_preset_name()
         if not name or not is_user_preset(name, self._current_channel):
             return
-        ok = QMessageBox.question(
-            self,
-            "Delete preset",
-            f"Delete preset '{name}' from the {self._current_channel} channel?",
-            QMessageBox.Yes | QMessageBox.No,
+        # Destructive + irreversible: default the focus to No so a
+        # stray Enter doesn't delete, and name what's being removed.
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle(self.tr("Delete preset?"))
+        box.setText(
+            self.tr("Delete “{name}” from the {channel} channel?").format(
+                name=name, channel=self._current_channel,
+            )
         )
-        if ok != QMessageBox.Yes:
+        box.setInformativeText(self.tr("This can't be undone."))
+        box.setStandardButtons(QMessageBox.Yes | QMessageBox.No)
+        box.setDefaultButton(QMessageBox.No)
+        if box.exec() != QMessageBox.Yes:
             return
         delete_user_preset(name, self._current_channel)
         # Drop the deleted preset from favourites too — otherwise a
