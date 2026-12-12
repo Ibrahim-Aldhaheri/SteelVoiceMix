@@ -8,6 +8,9 @@ try:
 except ImportError:  # Optional on installations without desktop integration.
     Gio = GLib = None
 
+from .settings import APP_NAME
+
+REGISTRY = 'org.freedesktop.host.portal.Registry'
 BUS = 'org.freedesktop.portal.Desktop'
 ROOT = '/org/freedesktop/portal/desktop'
 IFACE = 'org.freedesktop.portal.GlobalShortcuts'
@@ -28,6 +31,8 @@ class GlobalCycleShortcut(QObject):
     def __init__(self, parent=None, *, connection=None):
         super().__init__(parent)
         self._bus = connection
+        self._registration_done = False
+        self._registering = False
         self._session = None
         self._request_path = None
         self._request_sub = 0
@@ -121,7 +126,7 @@ class GlobalCycleShortcut(QObject):
             except GLib.Error as exc:
                 self.status.emit(str(exc))
                 return
-        if self._request_path:
+        if self._request_path or self._registering:
             return
         if self._active:
             if interactive:
@@ -131,6 +136,32 @@ class GlobalCycleShortcut(QObject):
             'org.freedesktop.DBus', 'org.freedesktop.DBus', 'NameOwnerChanged',
             '/org/freedesktop/DBus', BUS, 0, self._owner_changed))
         self._interactive = interactive
+        if self._registration_done:
+            self._create_session()
+            return
+
+        # A systemd user service has no app-*.scope to identify it. Register
+        # the installed desktop basename on this Gio peer before its first
+        # portal request; Qt's desktopFileName does not identify a Gio sender.
+        generation = self._generation
+        self._registering = True
+
+        def registered(bus, result):
+            try:
+                bus.call_finish(result)
+            except GLib.Error:
+                # Old portals lack Registry; a desktop launch may also already
+                # have an identity. CreateSession remains the permission gate.
+                pass
+            if generation != self._generation:
+                return
+            self._registering = False
+            self._registration_done = True
+            self._create_session()
+
+        self._call(ROOT, REGISTRY, 'Register', GLib.Variant('(sa{sv})', (APP_NAME, {})), registered)
+
+    def _create_session(self):
         session_token = _token()
         # Allow close() to release even a just-created, not-yet-reported session.
         self._session = self._handle('session', session_token)
@@ -139,6 +170,7 @@ class GlobalCycleShortcut(QObject):
     def _owner_changed(self, bus, sender, path, iface, member, params):
         _, old, new = params.unpack()
         if old and old != new:
+            self._registration_done = False
             self._end_request()
             self._session = None
             self.close()
@@ -199,6 +231,7 @@ class GlobalCycleShortcut(QObject):
 
     def close(self):
         self._generation += 1
+        self._registering = False
         for sub in self._subs:
             self._bus.signal_unsubscribe(sub)
         self._subs.clear()
