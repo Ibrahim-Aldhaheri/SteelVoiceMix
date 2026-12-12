@@ -297,3 +297,41 @@ def test_portal_exit_finishes_pending_request_without_revoking_opt_in(wire):
                         V('(s)', (NAME,)), None, 0, 1000, None)
     wait(lambda: messages)
     assert bound == []
+
+MEDIA = 'toggle-media-routing'
+
+
+def test_media_setup_keeps_existing_cycle_and_routes_only_its_own_key(wire):
+    p, obj, bound = wire
+    obj.restore()
+    wait(lambda: bound)
+    p.ids = [ACTION, MEDIA]
+    seen = []
+    obj.activated.connect(lambda: seen.append('cycle'))
+    obj.media_activated.connect(lambda: seen.append('media'))
+    obj.configure_media()
+    wait(lambda: len(bound) == 2)
+    request = dict(p.calls)['BindShortcuts'][1]
+    assert [s[0] for s in request] == [ACTION, MEDIA]
+    for key in (MEDIA, ACTION):
+        p.service.emit_signal(None, ROOT, IFACE, 'Activated', V('(osta{sv})', (p.session, key, 1, {})))
+    wait(lambda: len(seen) == 2)
+    assert seen == ['media', 'cycle']
+    obj.configure_media()
+    wait(lambda: any(m == 'ConfigureShortcuts' for m, _ in p.calls))
+
+
+def test_media_only_does_not_request_or_activate_cycle(wire):
+    p, obj, bound = wire
+    p.ids = [MEDIA]
+    seen = []
+    obj.activated.connect(lambda: seen.append('cycle'))
+    obj.media_activated.connect(lambda: seen.append('media'))
+    obj.configure_media()
+    wait(lambda: bound)
+    assert bound == [False]
+    assert [s[0] for s in dict(p.calls)['BindShortcuts'][1]] == [MEDIA]
+    for key in (ACTION, MEDIA):
+        p.service.emit_signal(None, ROOT, IFACE, 'Activated', V('(osta{sv})', (p.session, key, 1, {})))
+    wait(lambda: seen)
+    assert seen == ['media']

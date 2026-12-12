@@ -11,6 +11,9 @@ from gui import settings
 
 class RecordingShortcut(QObject):
     activated = Signal()
+    media_activated = Signal()
+    media_status = Signal(str)
+    media_bound = Signal(bool)
     bound = Signal(bool)
     status = Signal(str)
 
@@ -20,6 +23,9 @@ class RecordingShortcut(QObject):
 
     def configure(self):
         self.calls.append("configure")
+
+    def configure_media(self):
+        self.calls.append("media")
 
     def restore(self):
         self.calls.append("restore")
@@ -111,3 +117,31 @@ def test_migrate_legacy_in_app_shortcut_only_after_consent(portal, qapp, stub_da
         assert settings.load()["default_sink_cycle_enabled"] is False
     finally:
         win._cleanup_on_quit()
+
+def test_media_shortcut_uses_independent_opt_in_and_sinks_action(portal, qapp, stub_daemon, monkeypatch):
+    from gui.main_window import MixerGUI
+    from gui.tabs.sinks import SinksTab
+    from gui import sink_cycle
+
+    events = []
+    monkeypatch.setattr(SinksTab, 'toggle_media_routing', lambda self: events.append('media'), raising=False)
+    monkeypatch.setattr(sink_cycle, 'cycle_default_sink', lambda *args: events.append('cycle'))
+    win = MixerGUI()
+    try:
+        client = win.findChild(RecordingShortcut)
+        client.media_bound.emit(True)
+        assert settings.load().get('global_media_shortcut_enabled') is True
+        assert not settings.load().get('global_cycle_shortcut_enabled')
+        win.sinks_tab.configure_media_shortcut.emit()
+        assert client.calls == ['media']
+        client.media_status.emit('Meta+P')
+        assert win.sinks_tab.media_shortcut_status.text() == 'Meta+P'
+        client.media_activated.emit()
+        assert events == ['media']
+    finally:
+        win._cleanup_on_quit()
+    restarted = MixerGUI()
+    try:
+        assert restarted.findChild(RecordingShortcut).calls == ['restore']
+    finally:
+        restarted._cleanup_on_quit()

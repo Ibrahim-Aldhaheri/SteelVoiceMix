@@ -416,6 +416,28 @@ pub struct SurroundChannelGain {
     pub muted: bool,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaRouting {
+    #[serde(deserialize_with = "deserialize_apps")]
+    pub apps: Vec<String>,
+    pub to_media: bool,
+}
+
+pub fn valid_media_apps(apps: &[String]) -> bool {
+    apps.len() <= 128 && apps.iter().all(|app| {
+        !app.trim().is_empty() && app.len() <= 256 && !app.chars().any(char::is_control)
+    })
+}
+
+fn deserialize_apps<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let apps = Vec::<String>::deserialize(d)?;
+    if !valid_media_apps(&apps) {
+        return Err(serde::de::Error::custom("invalid media application list"));
+    }
+    Ok(apps)
+}
+
 /// Commands sent by the GUI client to the daemon.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd")]
@@ -436,6 +458,8 @@ pub enum ClientCommand {
     /// known browser/media-player binary will be moved to SteelMedia.
     #[serde(rename = "set-auto-route-browsers")]
     SetAutoRouteBrowsers { enabled: bool },
+    #[serde(rename = "set-media-routing")]
+    SetMediaRouting(MediaRouting),
     /// Toggle EQ filter-chain insertion on Game + Chat. Phase 1 chain is
     /// passthrough so this is audibly inert; the toggle proves the
     /// architecture before bands land.
@@ -632,6 +656,8 @@ pub enum DaemonEvent {
         media_sink_enabled: bool,
         hdmi_sink_enabled: bool,
         auto_route_browsers: bool,
+        media_apps: Vec<String>,
+        media_to_media: bool,
         eq_enabled: bool,
         // Boxed because EqState grew to 4 channels × 10 bands and would
         // otherwise dwarf every other variant of this enum (clippy's
@@ -681,6 +707,11 @@ pub enum DaemonEvent {
     /// Fired when browser auto-routing is toggled.
     #[serde(rename = "auto-route-browsers-changed")]
     AutoRouteBrowsersChanged { enabled: bool },
+    #[serde(rename = "media-routing-changed")]
+    MediaRoutingChanged {
+        media_apps: Vec<String>,
+        media_to_media: bool,
+    },
 
     /// Fired when EQ insertion is toggled.
     #[serde(rename = "eq-enabled-changed")]
@@ -863,6 +894,8 @@ mod tests {
             media_sink_enabled: true,
             hdmi_sink_enabled: false,
             auto_route_browsers: false,
+            media_apps: vec![],
+            media_to_media: false,
             eq_enabled: false,
             eq_state: Box::new(EqState::default()),
             surround_enabled: false,

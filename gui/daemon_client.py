@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from PySide6.QtCore import QObject, Signal
 
@@ -100,6 +101,7 @@ class DaemonSignals(QObject):
     status_message = Signal(str)
     battery_updated = Signal(int, str)
     media_sink_changed = Signal(bool)
+    media_routing_changed = Signal(list, bool)
     hdmi_sink_changed = Signal(bool)
     auto_route_browsers_changed = Signal(bool)
     eq_enabled_changed = Signal(bool)
@@ -174,6 +176,7 @@ class DaemonClient:
 
     def __init__(self, signals: DaemonSignals):
         self.signals = signals
+        self._routing_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-routing")
         self.running = True
         self._sock: socket.socket | None = None
 
@@ -225,6 +228,12 @@ class DaemonClient:
 
     def _handle_event(self, event: dict) -> None:
         ev = event.get("event", "")
+        if ev in ("status", "media-routing-changed"):
+            apps = event.get("media_apps", [])
+            self.signals.media_routing_changed.emit(
+                [app for app in apps if isinstance(app, str)] if isinstance(apps, list) else [],
+                event.get("media_to_media") is True,
+            )
         if ev == "chatmix":
             self.signals.chatmix_changed.emit(
                 event.get("game", 0), event.get("chat", 0)
@@ -420,6 +429,15 @@ class DaemonClient:
         payload = {"cmd": cmd}
         payload.update(extra)
         body = (json.dumps(payload) + "\n").encode()
+        if cmd in ("set-media-routing", "set-auto-route-browsers"):
+            # Keep conflicting rule changes ordered without waiting on a busy socket in Qt.
+            if self.running:
+                self._routing_writer.submit(self._send_body, body)
+            return
+        self._send_body(body)
+
+    @staticmethod
+    def _send_body(body: bytes) -> None:
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
                 sock.settimeout(2)
@@ -430,6 +448,7 @@ class DaemonClient:
 
     def stop(self) -> None:
         self.running = False
+        self._routing_writer.shutdown(wait=False)
         if self._sock:
             try:
                 self._sock.close()

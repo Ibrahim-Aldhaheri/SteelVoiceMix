@@ -192,6 +192,7 @@
 </context>
 <context>
     <name>SettingsTab</name>
+    <message><source>Manual shortcut fallback (CLI)</source><translation>إعداد الاختصار يدويًا (سطر الأوامر)</translation></message>
     <message>
         <source>Appearance</source>
         <translation>المظهر</translation>
@@ -626,6 +627,16 @@
 </context>
 <context>
     <name>SinksTab</name>
+    <message><source>To enable Auto-Routing, uncheck all apps in Choose apps and save.</source><translation>لتفعيل التوجيه التلقائي، ألغِ تحديد جميع التطبيقات ثم احفظ.</translation></message>
+    <message><source>Choose apps…</source><translation>اختيار التطبيقات…</translation></message>
+    <message><source>Set up Media shortcut…</source><translation>إعداد اختصار الوسائط…</translation></message>
+    <message><source>Selected apps</source><translation>التطبيقات المحددة</translation></message>
+    <message><source>Use Add Media above to switch apps between Game and Media.</source><translation>أضف مخرج الوسائط أعلاه للتبديل بين الألعاب والوسائط.</translation></message>
+    <message><source>Turn off Auto-Routing under Advanced routing and volume to choose apps.</source><translation>أوقف التوجيه التلقائي في إعدادات التوجيه ومستوى الصوت المتقدمة لاختيار التطبيقات.</translation></message>
+    <message><source>Choose apps to switch without changing the system default.</source><translation>اختر التطبيقات لتبديل مخرجها دون تغيير مخرج النظام الافتراضي.</translation></message>
+    <message><source>{output}: {apps}</source><translation>{output}: {apps}</translation></message>
+    <message><source>Switch to Game</source><translation>التبديل إلى الألعاب</translation></message>
+    <message><source>Switch to Media</source><translation>التبديل إلى الوسائط</translation></message>
     <message>
         <source>Virtual Sinks</source>
         <translation>المخارج الافتراضية</translation>
@@ -720,6 +731,8 @@
 </context>
 <context>
     <name>GlobalCycleShortcut</name>
+    <message><source>Switch selected apps between Game and Media</source><translation>تبديل التطبيقات المحددة بين الألعاب والوسائط</translation></message>
+    <message><source>No shortcut assigned.</source><translation>لم يُعيّن اختصار.</translation></message>
     <message><source>Cycle default audio output</source><translation>التبديل بين مخارج الصوت الافتراضية</translation></message>
     <message><source>Shortcut request cancelled.</source><translation>أُلغي طلب الاختصار.</translation></message>
     <message><source>The desktop could not complete the shortcut request.</source><translation>تعذّر على سطح المكتب إكمال طلب الاختصار.</translation></message>
@@ -1372,5 +1385,19 @@ Continue?</source>
         <extracomment>Tooltip/description for the Auto Power-Off section on the Deck tab. Explains the idle timer and warns that "Never" drains the battery faster.</extracomment>
         <translation>المدة التي تظل فيها السماعة مشغّلة دون صوت قبل الإيقاف التلقائي. الضبط على "أبدًا" يُبقيها مشغّلة بلا حد (يستنزف البطارية أسرع).</translation>
     </message>
+</context>
+<context>
+    <name>MediaAppPicker</name>
+    <message><source>Choose apps</source><translation>اختيار التطبيقات</translation></message>
+    <message><source>Only checked apps switch between Game and Media. The system default stays unchanged. Uncheck an app to stop managing it.</source><translation>تتنقل التطبيقات المحددة فقط بين الألعاب والوسائط دون تغيير مخرج النظام الافتراضي. ألغِ تحديد أي تطبيق لإيقاف توجيهه.</translation></message>
+    <message><source>Apps to switch</source><translation>التطبيقات المراد تبديل مخرجها</translation></message>
+    <message><source>Choose or type an app binary</source><translation>اختر ملف تشغيل التطبيق أو اكتب اسمه</translation></message>
+    <message><source>Add</source><translation>إضافة</translation></message>
+    <message><source>Looking for audio apps…</source><translation>جارٍ البحث عن التطبيقات الصوتية…</translation></message>
+    <message><source>Could not list audio apps. Add an app below.</source><translation>تعذّر عرض التطبيقات الصوتية. أضف تطبيقًا أدناه.</translation></message>
+    <message><source>Saved and active audio apps</source><translation>التطبيقات المحفوظة والنشطة صوتيًا</translation></message>
+    <message><source>No active audio apps.</source><translation>لا توجد تطبيقات صوتية نشطة.</translation></message>
+    <message><source>Use up to 256 bytes without control characters.</source><translation>استخدم 256 بايت كحد أقصى دون محارف تحكم.</translation></message>
+    <message><source>Choose up to 128 apps.</source><translation>اختر 128 تطبيقًا كحد أقصى.</translation></message>
 </context>
 </TS>

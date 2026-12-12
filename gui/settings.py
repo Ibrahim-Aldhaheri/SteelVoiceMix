@@ -37,7 +37,7 @@ def _derive_app_version() -> str:
 # Bumped manually on each beta cut; runtime derives from RPM if
 # available so this constant only matters in source-checkout /
 # manual-install scenarios.
-_APP_VERSION_FALLBACK = "0.4.3~beta9"
+_APP_VERSION_FALLBACK = "0.4.4~beta1"
 APP_VERSION = _derive_app_version()
 
 CONFIG_DIR = Path.home() / ".config" / APP_NAME
@@ -147,6 +147,7 @@ DEFAULTS: dict[str, Any] = {
     "auto_game_eq_snapshot_bands": [],
     # Portal consent is independent of legacy in-app shortcut settings.
     "global_cycle_shortcut_enabled": False,
+    "global_media_shortcut_enabled": False,
     # Retain the legacy keys when loading older settings files.
     "default_sink_cycle_enabled": False,
     "default_sink_cycle_combo": "Ctrl+Shift+S",

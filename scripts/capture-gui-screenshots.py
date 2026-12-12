@@ -43,9 +43,11 @@ def main() -> int:
         from gui.theme import apply_theme
 
         app = QApplication.instance() or QApplication(["steelvoicemix-screenshot"])
-        apply_theme("light")
+        from gui import settings
+        settings.save(dict(settings.load(), theme_mode="dark"))
+        apply_theme("dark")
         win = MixerGUI()
-        win.resize(1180, 880)
+        win.resize(1050, 660)
         win.show()
         win.signals.connected.emit()
         win.signals.oled_presence_changed.emit(True)
@@ -61,7 +63,24 @@ def main() -> int:
         if not win.grab().save(str(output / "main-window.png"), "PNG"):
             raise RuntimeError("could not save main-window.png")
 
-        win.overlay.set_orientation("vertical")
+        from gui.hrir_default import bundled_default_path
+        win.signals.surround_hrir_changed.emit(str(bundled_default_path()))
+        win.signals.surround_enabled_changed.emit(True)
+        win.surround_tab.stage.set_selected("fr")
+        for page in ("surround", "equalizer", "settings"):
+            win.resize(1100, 940 if page == "equalizer" else 760)
+            win._go_to_page(page)
+            for _ in range(3):
+                app.processEvents()
+            if page == "settings":
+                win.stack.currentWidget().ensureWidgetVisible(
+                    win.settings_tab.global_shortcut_status, 0, 275
+                )
+                app.processEvents()
+            if not win.grab().save(str(output / f"{page}.png"), "PNG"):
+                raise RuntimeError(f"could not save {page}.png")
+
+        win.overlay.set_orientation("horizontal")
         win.overlay.show_volumes(74, 56, "center")
         for _ in range(3):
             app.processEvents()
