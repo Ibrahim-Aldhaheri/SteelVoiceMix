@@ -9,6 +9,8 @@ mod mic_chain;
 mod mixer;
 mod protocol;
 mod routing;
+#[cfg(test)]
+mod media_routing_tests;
 mod surround_chain;
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -28,7 +30,7 @@ use protocol::{
     default_channel_bands, AncMode, ClientCommand, DaemonEvent, EqChannel, EqState, MicFeature,
     MicGain, MicState, PmShutdown, VolumeBoost, WirelessMode,
 };
-use routing::{spawn_router, RouterState};
+use routing::{spawn_router, RouterWake};
 
 /// Index of a surround channel key in the chain's fixed 7.1 order
 /// (FL FR FC LFE RL RR SL SR) — the same order as `audio.position` on
@@ -229,6 +231,8 @@ fn snapshot_status(state: &Arc<Mutex<MixerState>>) -> DaemonEvent {
         media_sink_enabled: st.media_sink_enabled,
         hdmi_sink_enabled: st.hdmi_sink_enabled,
         auto_route_browsers: st.auto_route_browsers,
+        media_apps: st.media_apps.clone(),
+        media_to_media: st.media_to_media,
         eq_enabled: st.eq_enabled,
         eq_state: Box::new(st.eq_state),
         surround_enabled: st.surround_enabled,
@@ -301,6 +305,8 @@ fn persist_sink_state(state: &Arc<Mutex<MixerState>>) {
         media_sink_enabled: st.media_sink_enabled,
         hdmi_sink_enabled: st.hdmi_sink_enabled,
         auto_route_browsers: st.auto_route_browsers,
+        media_apps: st.media_apps.clone(),
+        media_to_media: st.media_to_media,
         eq_enabled: st.eq_enabled,
         eq_state: st.eq_state,
         surround_enabled: st.surround_enabled,
@@ -394,7 +400,7 @@ fn handle_client(
     state: Arc<Mutex<MixerState>>,
     subscribers: Arc<Mutex<Vec<std::sync::mpsc::Sender<DaemonEvent>>>>,
     sinks: SharedSinks,
-    router: Arc<RouterState>,
+    router: RouterWake,
     running: Arc<AtomicBool>,
 ) {
     if !peer_is_same_uid(&stream) {
@@ -411,6 +417,24 @@ fn handle_client(
     // commands is fine, but any single line over the cap ends the
     // connection instead of growing the buffer without limit.
     let mut reader = BufReader::new(stream);
+
+    // Publish both mutually exclusive modes in the same order as state updates.
+    let routing_changed = |st: &MixerState| {
+        let _ = router.try_send(());
+        broadcast_event(
+            &subscribers,
+            DaemonEvent::AutoRouteBrowsersChanged {
+                enabled: st.auto_route_browsers,
+            },
+        );
+        broadcast_event(
+            &subscribers,
+            DaemonEvent::MediaRoutingChanged {
+                media_apps: st.media_apps.clone(),
+                media_to_media: st.media_to_media,
+            },
+        );
+    };
 
     loop {
         if !running.load(Ordering::Relaxed) {
@@ -507,20 +531,27 @@ fn handle_client(
                 info!("GUI requested: remove hdmi sink → enabled={enabled}");
                 broadcast_event(&subscribers, DaemonEvent::HdmiSinkChanged { enabled });
             }
+            ClientCommand::SetMediaRouting(selection) => {
+                {
+                    let mut st = state.lock_or_recover();
+                    st.auto_route_browsers = false;
+                    st.media_apps = selection.apps;
+                    st.media_to_media = selection.to_media;
+                    routing_changed(&st);
+                }
+                persist_sink_state(&state);
+            }
             ClientCommand::SetAutoRouteBrowsers { enabled } => {
-                router
-                    .enabled
-                    .store(enabled, std::sync::atomic::Ordering::Relaxed);
                 {
                     let mut st = state.lock_or_recover();
                     st.auto_route_browsers = enabled;
+                    if enabled {
+                        st.media_apps.clear();
+                        st.media_to_media = false;
+                    }
+                    routing_changed(&st);
                 }
                 persist_sink_state(&state);
-                info!("GUI requested: auto-route browsers → enabled={enabled}");
-                broadcast_event(
-                    &subscribers,
-                    DaemonEvent::AutoRouteBrowsersChanged { enabled },
-                );
             }
             ClientCommand::SetEqEnabled { enabled } => {
                 let actual = {
@@ -619,6 +650,8 @@ fn handle_client(
                     st.media_sink_enabled = false;
                     st.hdmi_sink_enabled = false;
                     st.auto_route_browsers = false;
+                    st.media_apps.clear();
+                    st.media_to_media = false;
                     st.eq_enabled = false;
                     st.eq_state = EqState::default();
                     st.surround_enabled = false;
@@ -635,10 +668,8 @@ fn handle_client(
                     st.mic_led_brightness = 10;
                     st.pm_shutdown = PmShutdown::ThirtyMinutes;
                     st.deck_control_enabled = false;
+                    routing_changed(&st);
                 }
-                router
-                    .enabled
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
                 persist_sink_state(&state);
                 info!("GUI requested: reset-state — every runtime pref reset to defaults");
                 // Fire one event per affected facet so the GUI can
@@ -651,10 +682,6 @@ fn handle_client(
                 broadcast_event(
                     &subscribers,
                     DaemonEvent::HdmiSinkChanged { enabled: false },
-                );
-                broadcast_event(
-                    &subscribers,
-                    DaemonEvent::AutoRouteBrowsersChanged { enabled: false },
                 );
                 broadcast_event(
                     &subscribers,
@@ -1411,6 +1438,8 @@ fn main() {
         media_sink_enabled,
         hdmi_sink_enabled,
         auto_route_browsers,
+        persisted.media_apps,
+        persisted.media_to_media,
         eq_enabled,
         eq_state,
         surround_enabled,
@@ -1442,8 +1471,7 @@ fn main() {
         surround_hrir_path,
         mic_state,
     )));
-    let router = Arc::new(RouterState::new(auto_route_browsers));
-    spawn_router(router.clone(), running.clone());
+    let router = spawn_router(state.clone(), running.clone());
 
     // Signal handling
     {
